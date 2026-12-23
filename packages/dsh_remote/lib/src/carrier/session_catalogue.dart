@@ -16,8 +16,12 @@ bool _useCatalogue(RemoteHostSession session, String endpoint, JsonMap args) => 
 // Each page is one complete RPC so a health check can go between pages.
 // Never carry a cursor into another connection, even to the same Host.
 extension _SessionCatalogue on RemoteTunnelCarrier {
-  Future<Object?> _readCatalogue(RemoteHostSession session, JsonMap request, Duration timeout) async {
-    final clock = Stopwatch()..start();
+  Future<Object?> _readCatalogue(
+    RemoteHostSession session,
+    JsonMap request,
+    CatalogueDeadline deadline,
+  ) async {
+    final clock = deadline.clock;
     void checkConnection() {
       if (_closed || _session != session || session.isClosed) {
         throw const RemoteRpcException('TRANSPORT_CLOSED', 'The directory connection ended.', isLocal: true);
@@ -26,11 +30,22 @@ extension _SessionCatalogue on RemoteTunnelCarrier {
 
     Future<Object?> read([String? id, int? index]) async {
       checkConnection();
-      final response = await session.rpc.call('harness.remote.call', {
-        ...request,
-        'goCatalogue': {'version': 1, 'id': ?id, 'index': ?index},
-      }, timeout: RemoteTunnelCarrier._remaining(timeout, clock));
+      final Object? response;
+      try {
+        response = await session.rpc.call('harness.remote.call', {
+          ...request,
+          'goCatalogue': {'version': 1, 'id': ?id, 'index': ?index},
+        }, timeout: deadline.remaining(clock.elapsed));
+      } on RemoteRpcException catch (error) {
+        // A continuation is bounded by the page format. Never replay the
+        // entire listing through the legacy path after accepting a page.
+        if (id != null && error.code == 'RESPONSE_TOO_LARGE') {
+          throw const DshProtocolException('Oversized remote catalogue continuation');
+        }
+        rethrow;
+      }
       checkConnection();
+      deadline.remaining(clock.elapsed);
       return response;
     }
 
@@ -76,8 +91,12 @@ extension _SessionCatalogue on RemoteTunnelCarrier {
         throw const DshProtocolException('Invalid compressed catalogue page');
       }
       compressed.add(base64Decode(data));
+      deadline.acceptPage(clock.elapsed);
     }
-    final decoded = await _decodeCatalogue(compressed.takeBytes(), size);
+    final decodeBudget = deadline.remaining(clock.elapsed);
+    final decoded = await _decodeCatalogue(compressed.takeBytes(), size)
+        .timeout(decodeBudget, onTimeout: () => throw CatalogueDeadline.expired);
+    deadline.remaining(clock.elapsed);
     final bundles = request['endpoint'] == 'pluginManager/listBundles';
     if (bundles ? decoded is! List : asMap(decoded)?['items'] is! List) {
       throw const DshProtocolException('Invalid remote catalogue');

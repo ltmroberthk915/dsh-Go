@@ -19,6 +19,7 @@ import '../channel/rpc_client.dart';
 import '../state.dart';
 import '../transport/transport.dart';
 import '../util/bytes.dart';
+import 'catalogue_deadline.dart';
 
 part 'remote_endpoints.dart';
 part 'session_catalogue.dart';
@@ -125,7 +126,7 @@ class RemoteTunnelCarrier extends DshCarrier
   RemoteTunnelCarrier({
     required this.hostId,
     required RemoteSessionOpener open,
-    this.callTimeout = const Duration(seconds: 65),
+    this.callTimeout = CatalogueDeadline.defaultCallTimeout,
     this.streamControlTimeout = const Duration(seconds: 15),
     this.healthInterval = const Duration(seconds: 25),
     this.healthTimeout = const Duration(seconds: 10),
@@ -433,7 +434,7 @@ class RemoteTunnelCarrier extends DshCarrier
     if (archivedFilter != null && session.capabilities.contains(SessionArchiveFilter.capability)) {
       request['archivedFilter'] = archivedFilter.name;
     }
-    final catalogue = _useCatalogue(session, endpoint, args);
+    final catalogue = _useCatalogue(session, endpoint, args) ? CatalogueDeadline(callTimeout, timeout) : null;
     final privatePayload =
         speech ||
         endpoint == 'fileUploads/upload' ||
@@ -459,8 +460,8 @@ class RemoteTunnelCarrier extends DshCarrier
       } else {
         try {
           final budget = clock != null ? _remaining(timeout!, clock) : timeout ?? (speech ? _speechTimeout : callTimeout);
-          response = catalogue
-              ? await _readCatalogue(session, request, budget)
+          response = catalogue != null
+              ? await _readCatalogue(session, request, catalogue)
               : await session.rpc.call('harness.remote.call', request, timeout: budget);
         } on RemoteRpcException catch (error) {
           if (!error.isLocal && _dispatchRefusals.contains(error.code)) {
@@ -472,7 +473,15 @@ class RemoteTunnelCarrier extends DshCarrier
               !_canReplay(endpoint, args)) {
             rethrow;
           }
-          response = await _callTransferred(session, endpoint, encoded ?? utf8.encode(jsonEncode(request)), timeout);
+          // A refused first page made no progress. A legacy transfer must
+          // consume the same original budget, never another full timeout.
+          response = await _callTransferred(
+            session,
+            endpoint,
+            encoded ?? utf8.encode(jsonEncode(request)),
+            catalogue?.initialTimeout ?? timeout,
+            clock: catalogue?.clock,
+          );
         }
       }
     } on RemoteRpcException catch (error) {

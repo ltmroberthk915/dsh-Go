@@ -153,6 +153,17 @@ void main() {
     expect(rows.single.raw['title'], '多行\n' * 10000);
   });
 
+  test('a rejected continuation cannot replay the listing on the legacy transfer path', () async {
+    final split = Uint8List(_pageBytes + 1);
+    host.handlers['session/list'] = (_) => _page(split, 90000, index: host.unaryRequests.length - 1);
+    host.beforeUnaryResponse = (_) async {
+      if (host.unaryRequests.length == 2) host.directResponseLimit = 1;
+    };
+    await expectLater(client.sessionSnapshot(), throwsA(isA<DshProtocolException>()));
+    expect(host.unaryRequests, hasLength(2));
+    expect(host.rpcMethods, isNot(contains('harness.remote.transfer.open')));
+  });
+
   test('bundle arrays negotiate independently and nonstandard payloads use the legacy path', () async {
     const bundles = [
       {'name': 'bundle', 'enabled': true},
