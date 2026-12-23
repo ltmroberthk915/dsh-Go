@@ -132,6 +132,77 @@ Map<String, Object?> _attachment(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  testWidgets('remote Codex keeps short pauses, releases long idle subscriptions and never wakes an old chat', (
+    tester,
+  ) async {
+    const host = HostRef.relay('codex-pause');
+    SharedPreferences.setMockInitialValues({'agent_session.relay.codex-pause.codex': 'codex/s1'});
+    final server = _FakeAgentServer();
+    server.handlers['attach'] = (req, socket) => socket.push({
+      'id': req['id'],
+      'ok': true,
+      'result': _attachment('codex', 's1'),
+    });
+    final client = server.client();
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        agentBackendChoiceProvider.overrideWith(() => _FixedChoice('codex')),
+        agentTranscriptCacheProvider.overrideWithValue(AgentTranscriptCache(root: () => Future.error('memory-only'))),
+        agentBackendsConnectionProvider.overrideWithValue(
+          HostConnection(client: client, isLocal: false, kind: host.kind, hostId: host.id),
+        ),
+      ],
+    );
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.resumed);
+    final sub = container.listen(agentChatProvider, (_, _) {});
+    Future<void> pause(Duration duration) async {
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.paused);
+      await tester.pump(duration);
+    }
+
+    Future<void> resume() async {
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+
+    int calls(String op) => server.requests.where((r) => r['op'] == op).length;
+    try {
+      await tester.pump();
+      expect(container.read(agentChatProvider).session?.key, 'codex/s1');
+      await pause(const Duration(minutes: 4));
+      await resume();
+      await tester.pump(const Duration(minutes: 2));
+      expect(calls('detach'), 0);
+      expect(calls('attach'), 1);
+
+      await pause(const Duration(minutes: 6));
+      expect(calls('detach'), 1);
+      await resume();
+      expect(calls('attach'), 2);
+
+      await pause(const Duration(seconds: 1));
+      await container.read(agentChatProvider.notifier).newChat();
+      await tester.pump(const Duration(minutes: 6));
+      await resume();
+      expect(calls('detach'), 2);
+      expect(calls('attach'), 2);
+      expect(calls('open'), 0);
+      expect(calls('submit'), 0);
+    } finally {
+      sub.close();
+      container.dispose();
+      await client.close();
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+  });
+
   test('mode helpers cover dsh, codex, advertised modes, and bypass detection', () {
     expect(agentKnownModes('dsh').map((m) => m.id), ['default', 'bypassPermissions']);
     expect(agentKnownModes('acp:dsh').map((m) => m.id), ['default', 'bypassPermissions']);

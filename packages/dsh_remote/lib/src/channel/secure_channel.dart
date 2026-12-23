@@ -90,6 +90,8 @@ class SecureChannel {
   final NoiseIkSession _noise;
   final SecureMessageCodec _incoming = SecureMessageCodec();
   final SecureMessageCodec _outgoing = SecureMessageCodec();
+  final _sinceInbound = Stopwatch()..start();
+  int _inboundFragments = 0;
   Completer<void>? _handshakeDone;
   void Function(Uint8List message)? _onMessage;
   void Function(SecureChannelClosed reason)? _onClosed;
@@ -113,6 +115,11 @@ class SecureChannel {
   SecureChannelClosed? get closedReason => _closedReason;
 
   int get maxMessageBytes => _outgoing.maxMessageBytes;
+
+  /// Progress on this channel only. Neither control pings nor unvalidated
+  /// data can keep a stalled RPC alive.
+  Duration get sinceInbound => _sinceInbound.elapsed;
+  int get inboundFragments => _inboundFragments;
 
   void enableLargeMessages() {
     _incoming.enableLargeMessages();
@@ -182,6 +189,8 @@ class SecureChannel {
         throw const ProtocolError('Relay counter is duplicated or out of order.');
       }
       final message = _incoming.decode(_noise.decrypt(ciphertext));
+      _sinceInbound.reset();
+      if (message == null || message.length > secureFragmentChunkBytes) _inboundFragments++;
       if (message == null) return;
       final handler = _onMessage;
       if (handler == null) {

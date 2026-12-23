@@ -610,7 +610,16 @@ class RelayTransport implements LeaseAwareTransport {
       },
       onDone: () {
         if (identical(_data, socket)) {
-          _fail(RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket closed.', closeCode: socket.closeCode));
+          // Data loss retires this lifetime, even on 4008. A Control refusal
+          // with the same code is handled separately in _onControlClosed.
+          final code = socket.closeCode;
+          _fail(
+            RemoteTransportClosed(
+              'CONNECTION_FAILED',
+              'Relay data socket closed (${code ?? 'no code'}).',
+              closeCode: code,
+            ),
+          );
         }
       },
       cancelOnError: true,

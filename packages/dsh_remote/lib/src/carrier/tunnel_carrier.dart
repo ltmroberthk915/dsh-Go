@@ -9,6 +9,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -20,6 +21,7 @@ import '../transport/transport.dart';
 import '../util/bytes.dart';
 
 part 'remote_endpoints.dart';
+part 'session_catalogue.dart';
 part 'workspace_download.dart';
 
 /// Omit binary results from diagnostics, including base64 on older Hosts.
@@ -150,7 +152,7 @@ class RemoteTunnelCarrier extends DshCarrier
   RemoteHostSession? _session;
   Future<RemoteHostSession>? _opening;
   Timer? _health;
-  Future<bool>? _probing;
+  ({RemoteHostSession session, Future<bool> result})? _probing;
   bool _closed = false;
   RemoteFailure? _lastFailure;
   final StreamController<RemoteFailure> _failures = StreamController.broadcast();
@@ -344,7 +346,14 @@ class RemoteTunnelCarrier extends DshCarrier
     final session = _session;
     if (session == null) return Future.value(true);
     session.rpc.channel.checkControlHealth();
-    return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() => _probing = null);
+    if (session.isClosed) return Future.value(false);
+    final active = _probing;
+    if (active != null && identical(active.session, session)) return active.result;
+    final result = _check(session, timeout ?? healthTimeout).whenComplete(() {
+      if (identical(_probing?.session, session)) _probing = null;
+    });
+    _probing = (session: session, result: result);
+    return result;
   }
 
   Future<bool> _check(RemoteHostSession session, Duration timeout) async {
@@ -352,6 +361,7 @@ class RemoteTunnelCarrier extends DshCarrier
       await session.rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: timeout);
     } on RemoteRpcException catch (error) {
       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
+      if (session.isClosed) return false; // rpc.done owns the transport's close reason.
       if (error.code == 'RATE_LIMITED') return true; // No RPC slot was available to send the probe.
       _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: ${error.message}', retryable: true));
       await session.close();
@@ -423,7 +433,13 @@ class RemoteTunnelCarrier extends DshCarrier
     if (archivedFilter != null && session.capabilities.contains(SessionArchiveFilter.capability)) {
       request['archivedFilter'] = archivedFilter.name;
     }
-    final privatePayload = speech || endpoint == 'fileUploads/upload' || endpoint == agentBackendsCallEndpoint;
+    final catalogue = _useCatalogue(session, endpoint, args);
+    final privatePayload =
+        speech ||
+        endpoint == 'fileUploads/upload' ||
+        endpoint == agentBackendsCallEndpoint ||
+        endpoint == 'session/list' ||
+        endpoint == 'pluginManager/listBundles';
     _tracer?.call(DshTraceEntry('out', 'rpc', {'endpoint': endpoint, if (!privatePayload) 'args': args}));
     final isDsBotCall = endpoint == DsBotRpcTransport.callEndpoint;
     final forceTransfer = isDsBotCall && args['endpoint'] == 'state' && session.supportsTransfer;
@@ -443,7 +459,9 @@ class RemoteTunnelCarrier extends DshCarrier
       } else {
         try {
           final budget = clock != null ? _remaining(timeout!, clock) : timeout ?? (speech ? _speechTimeout : callTimeout);
-          response = await session.rpc.call('harness.remote.call', request, timeout: budget);
+          response = catalogue
+              ? await _readCatalogue(session, request, budget)
+              : await session.rpc.call('harness.remote.call', request, timeout: budget);
         } on RemoteRpcException catch (error) {
           if (!error.isLocal && _dispatchRefusals.contains(error.code)) {
             return _foldRpcFailure(endpoint, error, direct: true);

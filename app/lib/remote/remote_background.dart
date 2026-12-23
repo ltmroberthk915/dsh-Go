@@ -103,7 +103,7 @@ final remoteBackgroundProvider = Provider.autoDispose<void>((ref) {
 
   Future<void> snapshot(DshClient expectedClient, MuxGeneration expected, Set<String> changes) async {
     try {
-      final sessions = await expectedClient.listSessions();
+      final sessions = await expectedClient.sessionSnapshot();
       if (!ref.mounted ||
           !identical(boundClient, expectedClient) ||
           !identical(expectedClient.mux.generation, expected) ||

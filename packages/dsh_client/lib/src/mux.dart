@@ -161,7 +161,18 @@ class DshMux {
   Stream<MuxEventReceipt> get hostEventReceipts => _hostReceipts.stream;
   MuxEventProvenance? provenanceFor(HostEvent event) => _provenance[event];
 
+  // Bump before delivery. A listener reacting to an edge must not join a
+  // directory read that began before that edge.
+  int _sessionRevision = 0;
+  int get sessionRevision => _sessionRevision;
+
   void _publishHostEvent(HostEvent event) {
+    if (event is SessionAddedEvent ||
+        event is SessionRemovedEvent ||
+        event is SessionStatusEvent ||
+        event is SessionActivityEvent) {
+      _sessionRevision++;
+    }
     final current = generation;
     if (current != null) {
       final proof = MuxEventProvenance._(this, current);

@@ -140,6 +140,39 @@ void main() {
     );
   });
 
+  test('4008 on the data socket retires the channel and reconnects once without exposing the reason', () async {
+    final client = await connect();
+    final carrier = client.remoteCarrier!;
+    final first = server.links.values.single.id;
+    final me = await clientId();
+    final ended = carrier.session!.rpc.done;
+    await server.relayAttachments['$first:$me']!.ws.close(4008, 'private data reason');
+    final failure = await ended.timeout(const Duration(seconds: 5));
+    expect(failure.retryable, isTrue);
+    expect(failure.message, contains('Relay data socket closed (4008)'));
+    expect(failure.message, isNot(contains('private')));
+    await _eventually(() => host.handshakes.length == 2);
+    expect(await client.listSessions(), isEmpty);
+    expect(host.handshakes, [first, server.links.values.single.id]);
+    expect(server.links.values.single.id, isNot(first));
+  });
+
+  test('4008 on the control socket stays terminal after a foreground probe', () async {
+    final client = await connect();
+    final carrier = client.remoteCarrier!;
+    final ended = carrier.session!.rpc.done;
+    final me = await clientId();
+    await server.peers[me]!.ws.close(4008, 'private control reason');
+    final failure = await ended.timeout(const Duration(seconds: 5));
+    expect(failure.retryable, isFalse);
+    expect(failure.message, contains('Control channel closed (4008'));
+    expect(failure.message, isNot(contains('private')));
+    await _eventually(() => carrier.state?.phase == RemoteConnectionPhase.failed);
+    await carrier.probe();
+    expect(carrier.state?.phase, RemoteConnectionPhase.failed);
+    expect(host.handshakes, hasLength(1));
+  });
+
   test('an older Server without attach keeps ciphertext on the Control socket', () async {
     server.relayAttach = false;
     await host.goOffline();

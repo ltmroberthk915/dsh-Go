@@ -416,7 +416,7 @@ class DshAlertSource implements AlertSource {
   bool get connected => client.mux.generation != null;
 
   @override
-  Future<List<SessionSummary>> listSessions() => client.listSessions();
+  Future<List<SessionSummary>> listSessions() => client.sessionSnapshot();
 
   @override
   Future<ToolCallPart?> approvalCall(ApprovalRequest request) async {

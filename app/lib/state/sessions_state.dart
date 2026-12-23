@@ -290,7 +290,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
       _titlesLanded = null;
       unawaited(sub.cancel());
     });
-    return _buildRead = _load(r, conn.client, seq, identity);
+    return _buildRead = _load(r, conn.client, seq, identity, snapshot: true);
   }
 
   Future<List<SessionSummary>> _load(
@@ -299,6 +299,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     int seq,
     ReadListIdentity? identity, {
     SessionArchiveFilter? view,
+    bool snapshot = false,
   }) async {
     // A filtered read only updates a partition of this connection's full
     // inventory. The workspace stream owns the partition boundary.
@@ -315,7 +316,11 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     final List<SessionSummary> sessions;
     _listsOut++;
     try {
-      sessions = filter == null ? await client.listSessions() : await client.listSessionsFor(filter);
+      if (filter != null) {
+        sessions = await client.listSessionsFor(filter);
+      } else {
+        sessions = snapshot ? await client.sessionSnapshot() : await client.listSessions();
+      }
     } finally {
       if (r.mounted) _listsOut--;
     }
@@ -617,10 +622,10 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
       // Refreshes asked for meanwhile share the one read.
       return _afterBuild ??= _refreshNow().whenComplete(() => _afterBuild = null);
     }
-    return _refreshNow(view: view);
+    return _refreshNow(view: view, snapshot: !afterBuild);
   }
 
-  Future<void> _refreshNow({SessionArchiveFilter? view, bool silent = false}) async {
+  Future<void> _refreshNow({SessionArchiveFilter? view, bool silent = false, bool snapshot = false}) async {
     final r = ref;
     final conn = r.read(readListLiveConnectionProvider);
     if (conn == null || !conn.hasDsh) return;
@@ -630,7 +635,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     // An opportunistic read must not switch the drawer to read-only every 8s.
     final activity = silent ? null : cache.beginRefresh(ReadListKind.sessions, identity);
     try {
-      final sessions = await _load(r, conn.client, seq, identity, view: view);
+      final sessions = await _load(r, conn.client, seq, identity, view: view, snapshot: snapshot);
       if (r.mounted && seq == _loadSeq) {
         state = AsyncData(sessions);
         if (activity != null) cache.finishRefresh(ReadListKind.sessions, activity);

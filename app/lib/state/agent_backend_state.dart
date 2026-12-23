@@ -464,8 +464,8 @@ class AgentChatView {
 /// Host stays asleep on screen ([AgentChatView.asleep]) and is resumed by
 /// the next message ([wake]: or when asked), and only where the phone kept
 /// nothing of it is it resumed to be read. Only [newChat] starts another
-/// session. While the app is in the background an idle conversation is
-/// detached, so the Host can count it idle and close it.
+/// session. In the background an idle conversation releases its subscription
+/// after a short grace period for remote Codex, or immediately otherwise.
 class AgentChatController extends Notifier<AgentChatView> {
   static String _keyPref(HostRef host, String backend) => 'agent_session.${host.kind.name}.${host.id}.$backend';
 
@@ -510,11 +510,12 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// earlier one stale.
   var _generation = 0;
   var _conversation = 0;
-  var _reattaching = false;
-  Future<bool>? _attaching;
+  ({int generation, Future<bool> result})? _attaching;
 
   /// Detached while the app is away ([_park]); attached again on the way back.
   var _parked = false;
+  Timer? _parkTimer;
+  bool _parkWhenIdle = false;
 
   /// What 重试 does.
   Future<void> Function()? _again;
@@ -545,9 +546,10 @@ class AgentChatController extends Notifier<AgentChatView> {
     final channel = connection.client.openAgentChannel();
     _channel = channel;
     _pushes = channel.pushes.listen(_onPush);
-    final lifecycle = AppLifecycleListener(onResume: () => unawaited(_reattach()), onPause: _park);
+    final lifecycle = AppLifecycleListener(onResume: _foreground, onPause: _background);
     ref.onDispose(() {
       lifecycle.dispose();
+      _cancelPark();
       _retryTimer?.cancel();
       _cancelFlush();
       _save();
@@ -568,6 +570,8 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// Nothing of a conversation in hand.
   void _blank() {
+    _cancelPark();
+    _parked = false;
     _cancelFlush();
     _transcript.reset(const []);
     _events = [];
@@ -822,7 +826,7 @@ class AgentChatController extends Notifier<AgentChatView> {
           error: late ? appL10n.agentOpenTimeout : null,
           retryable: late,
         );
-        if (!_reattaching) _retry(const Duration(seconds: 2));
+        if (_attaching?.generation != _generation) _retry(const Duration(seconds: 2));
       case _Problem.gone:
         unawaited(_remember(null));
         _cache.drop(_hostKey, '$_backend/${saved.sessionId}');
@@ -848,21 +852,42 @@ class AgentChatController extends Notifier<AgentChatView> {
     await again();
   }
 
-  /// The app goes to the background: what is on screen is kept (it may not
-  /// come back), and a conversation nothing is happening in lets go of its
-  /// session, so the Host sees it idle and may close it. A running turn, or
-  /// one waiting for an answer, stays attached: its events keep coming.
-  void _park() {
+  void _background() {
     if (!ref.mounted) return;
     _save();
     unawaited(_cache.flush());
+    // Keep an existing remote Codex subscription across short app switches.
+    // A full attach would request the whole history on the way back.
+    if (_backend == 'codex' && _host.kind == HostKind.relay) {
+      _parkTimer ??= Timer(const Duration(minutes: 5), () {
+        _parkWhenIdle = true;
+        _park();
+      });
+    } else {
+      _park();
+    }
+  }
+
+  void _cancelPark() {
+    _parkTimer?.cancel();
+    _parkTimer = null;
+    _parkWhenIdle = false;
+  }
+
+  void _foreground() {
+    _cancelPark();
+    unawaited(_reattach());
+  }
+
+  void _park() {
+    if (!ref.mounted || _parked) return;
     final session = state.session;
     final channel = _channel;
-    if (session == null || channel == null || _parked || !state.connected) return;
+    if (channel == null || (state.connected ? session == null : !_parkWhenIdle)) return;
     if (_transcript.running || _pending != null || state.approvals.isNotEmpty || state.questions.isNotEmpty) return;
     _parked = true;
     _retryTimer?.cancel();
-    unawaited(channel.detach(session.key).catchError((_) {}));
+    if (session != null && state.connected) unawaited(channel.detach(session.key).catchError((_) {}));
   }
 
   void _adopt(AgentAttachment attachment) {
@@ -886,6 +911,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     _transcript.syntheticBypass = attachment.capabilities.syntheticBypass;
     _settlePending();
     state = _view(session: session, saved: null, capabilities: attachment.capabilities, connected: true);
+    if (_parkWhenIdle) _park();
     unawaited(_remember(_conversationOf(session)));
     _save();
     // The agent's settings page offers what its sessions offer.
@@ -1005,17 +1031,29 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _retry(Duration delay) {
     _retryTimer?.cancel();
+    final generation = _generation;
     _retryTimer = Timer(delay, () async {
       // Away: the way back attaches.
-      if (!ref.mounted || state.connected || _parked) return;
-      if (!await _reattach() && ref.mounted) _retry(delay < const Duration(seconds: 30) ? delay * 2 : delay);
+      if (!ref.mounted || generation != _generation || state.connected || _parked) return;
+      if (!await _reattach() && ref.mounted && generation == _generation && !_parked) {
+        _retry(delay < const Duration(seconds: 30) ? delay * 2 : delay);
+      }
     });
   }
 
   /// Whether the conversation is attached again where it runs (or there is
   /// none to attach): after the socket dropped, or the app was away. It is
   /// not woken for this: where it no longer runs, it sleeps.
-  Future<bool> _reattach() => _attaching ??= _attachAgain().whenComplete(() => _attaching = null);
+  Future<bool> _reattach() {
+    final active = _attaching;
+    final generation = _generation;
+    if (active != null && active.generation == generation) return active.result;
+    final result = _attachAgain().whenComplete(() {
+      if (_attaching?.generation == generation) _attaching = null;
+    });
+    _attaching = (generation: generation, result: result);
+    return result;
+  }
 
   Future<bool> _attachAgain() async {
     if ((state.connected && !_parked) || _channel == null) return true;
@@ -1027,13 +1065,9 @@ class AgentChatController extends Notifier<AgentChatView> {
       state = _view(opening: state.opening, connected: true);
       return true;
     }
-    _reattaching = true;
-    try {
-      if (await _open(shown, _generation, wake: _Wake.never)) return true;
-    } finally {
-      _reattaching = false;
-    }
-    if (!ref.mounted) return true;
+    final generation = _generation;
+    if (await _open(shown, generation, wake: _Wake.never)) return true;
+    if (!ref.mounted || generation != _generation) return false;
     // An answer from the Host, even a refusal, is not a lost connection; a
     // lost one is tried again, whoever asked.
     if (!state.connected && !(_retryTimer?.isActive ?? false)) _retry(const Duration(seconds: 2));
@@ -1108,6 +1142,7 @@ class AgentChatController extends Notifier<AgentChatView> {
         if (!_transcript.running) {
           // A turn ended, or a fact arrived between turns (the title): kept.
           _save();
+          if (_parkWhenIdle) _park();
           unawaited(_remember(_conversationOf(state.session!)));
           if (_idle != null && !_idle!.isCompleted) _idle!.complete();
         } else if (_events.length - _settledAt > 4096) {
@@ -1671,6 +1706,8 @@ final _saysSignIn = RegExp(
 _Problem _problemOf(Object error) {
   if (error is DshRemoteException) {
     switch (error.code.substring(error.code.indexOf('/') + 1)) {
+      case 'RPC_TIMEOUT':
+        return _Problem.timeout;
       case 'too-many-sessions':
         return _Problem.tooMany;
       case 'not-installed':
