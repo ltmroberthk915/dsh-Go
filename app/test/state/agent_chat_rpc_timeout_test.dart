@@ -79,7 +79,8 @@ class _Carrier extends DshCarrier implements DshMuxLink {
 }
 
 void main() {
-  testWidgets('RPC_TIMEOUT retries the watch but never replays an uncertain submit', (tester) async {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('RPC_TIMEOUT retries the watch but never replays an uncertain submit', () async {
     SharedPreferences.setMockInitialValues({});
     final carrier = _Carrier();
     final client = DshClient.withCarrier(carrier);
@@ -94,22 +95,39 @@ void main() {
       ),
     ]);
     addTearDown(container.dispose);
+    // Keep the provider observed just as it is on the chat screen. Wait for
+    // attachment delivery, not merely the instant its retry timer fires.
+    final attached = Completer<void>();
+    final reattached = Completer<void>();
+    final sub = container.listen(agentChatProvider, (_, view) {
+      if (!view.connected || view.session?.key != 'codex/one') return;
+      final watches = carrier.operations.where((op) => op == 'codex/one').length;
+      if (watches == 1 && !attached.isCompleted) attached.complete();
+      if (watches == 2 && !reattached.isCompleted) reattached.complete();
+    });
+    addTearDown(sub.close);
+    Future<void> waitForWatch(Completer<void> ready) => ready.future.timeout(
+      const Duration(seconds: 8),
+      onTimeout: () {
+        final view = container.read(agentChatProvider);
+        fail('Watch not attached: ${carrier.operations}, connected=${view.connected}, error=${view.error}');
+      },
+    );
     final chat = container.read(agentChatProvider.notifier);
-    await tester.pump();
+    await container.pump();
     await chat.resume(const AgentSessionSummary(id: 'one', title: 'test', cwd: '/w'));
     expect(container.read(agentChatProvider).error, appL10n.agentOpenTimeout);
     expect(container.read(agentChatProvider).connected, isFalse);
     expect(carrier.operations, ['probe']);
 
-    await tester.pump(const Duration(seconds: 2));
+    await waitForWatch(attached);
     expect(container.read(agentChatProvider).session?.key, 'codex/one');
     expect(carrier.operations, ['probe', 'probe', 'codex/one']);
 
     expect(await chat.send('once'), isTrue);
     expect(container.read(agentChatProvider).error, appL10n.agentSubmitUnsure);
     carrier.dropWatch();
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 3));
+    await waitForWatch(reattached);
     expect(container.read(agentChatProvider).connected, isTrue);
     expect(container.read(agentChatProvider).session?.key, 'codex/one');
     expect(carrier.operations, ['probe', 'probe', 'codex/one', 'submit', 'codex/one']);
