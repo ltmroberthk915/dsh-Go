@@ -4,6 +4,7 @@ import 'dart:io' show IOException;
 import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteDshClient;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -488,9 +489,12 @@ class AgentChatController extends Notifier<AgentChatView> {
   AgentChannel? _channel;
   StreamSubscription<AgentChannelPush>? _pushes;
   PendingPrompt? _pending;
+  String? _awaitingEcho;
   Timer? _retryTimer;
   Timer? _watchRetry;
   int? _unavailableGeneration;
+  int? _watchAfterReceipt;
+  bool _remoteCodex = false;
   Timer? _flushTimer;
   var _revision = 0;
   var _commandsRevision = 0;
@@ -543,6 +547,11 @@ class AgentChatController extends Notifier<AgentChatView> {
     final connection = ref.watch(agentBackendsConnectionProvider);
     _host = ref.watch(activeHostProvider);
     _backend = backend ?? '';
+    // A paired computer keeps its identity when UnifiedComputerLink falls
+    // back to the same remote tunnel used by a relay host (including P2P).
+    _remoteCodex = _backend == 'codex' &&
+        (_host.kind == HostKind.relay ||
+            (_host.kind == HostKind.computer && !_host.isThisComputer && connection?.client.isRemote == true));
     _cache = ref.read(agentTranscriptCacheProvider);
     // The notifier outlives a rebuild: nothing of the last engine or Host stays.
     final generation = ++_generation;
@@ -591,6 +600,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     _settledAt = 0;
     _touched = false;
     _pending = null;
+    _awaitingEcho = null;
     _turn = null;
     _again = null;
     _pendingMode = null;
@@ -806,8 +816,7 @@ class AgentChatController extends Notifier<AgentChatView> {
       if (!ref.mounted || !identical(channel, _channel) || generation != _generation) return false;
       if (attaching &&
           wake != _Wake.always &&
-          _backend == 'codex' &&
-          _host.kind == HostKind.relay &&
+          _remoteCodex &&
           state.sessionId == saved.sessionId &&
           error is DshRemoteException &&
           error.code == 'internal' &&
@@ -836,12 +845,19 @@ class AgentChatController extends Notifier<AgentChatView> {
     _watchRetry?.cancel();
     _watchRetry = null;
     _unavailableGeneration = null;
+    _watchAfterReceipt = null;
   }
 
   void _retryWatch(int generation, int attempt) {
     if (!ref.mounted || generation != _generation || _unavailableGeneration != generation || _away) return;
     final saved = state.saved;
-    if (saved == null || state.session != null || state.opening || _pending != null) return;
+    if (saved == null || state.session != null || state.opening) return;
+    // Only a fresh snapshot can settle an accepted input whose echo was
+    // lost. Leave a session creation, upload or submit in flight alone.
+    if (_pending != null && _pending!.requestId != _awaitingEcho) {
+      _watchAfterReceipt = attempt;
+      return;
+    }
     state = _view(opening: true, loading: true);
     unawaited(_open(saved, generation, wake: _Wake.never, watchAttempt: attempt));
   }
@@ -916,7 +932,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     unawaited(_cache.flush());
     // Keep an existing remote Codex subscription across short app switches.
     // A full attach would request the whole history on the way back.
-    if (_backend == 'codex' && _host.kind == HostKind.relay) {
+    if (_remoteCodex) {
       _parkTimer ??= Timer(const Duration(minutes: 5), () {
         _parkWhenIdle = true;
         _park();
@@ -994,13 +1010,14 @@ class AgentChatController extends Notifier<AgentChatView> {
     unawaited(ref.read(agentChatDefaultsProvider(_backend).notifier).learn(attachment.capabilities));
   }
 
-  /// Whether [a] and [b] are one log: as long, and alike at both ends.
+  /// A new watch can replace a picture reference or correct text anywhere in
+  /// the log. Check the newest events first without encoding long messages.
   static bool _sameLog(List<AgentEvent> a, List<AgentEvent> b) {
-    if (a.length != b.length || a.isEmpty) return false;
-    for (var i = a.length - 1; i >= 0 && i >= a.length - 16; i--) {
-      if (jsonEncode(a[i]) != jsonEncode(b[i])) return false;
+    if (a.length != b.length) return false;
+    for (var i = a.length - 1; i >= 0; i--) {
+      if (!identical(a[i], b[i]) && !jsonEquals(a[i], b[i])) return false;
     }
-    return jsonEncode(a.first) == jsonEncode(b.first);
+    return true;
   }
 
   /// Hands the conversation's log to the cache, without the deltas its
@@ -1241,7 +1258,10 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _settlePending() {
     final pending = _pending;
-    if (pending != null && _transcript.recorded(pending.requestId)) _pending = null;
+    if (pending != null && _transcript.recorded(pending.requestId)) {
+      _pending = null;
+      _awaitingEcho = null;
+    }
   }
 
   AgentChatView _view({
@@ -1303,6 +1323,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     }
     if (!ref.mounted || generation != _generation) return false;
     final id = 'm${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${Random().nextInt(1 << 20)}';
+    _awaitingEcho = null;
     _pending = PendingPrompt(
       requestId: id,
       text: trimmed,
@@ -1364,6 +1385,11 @@ class AgentChatController extends Notifier<AgentChatView> {
         // A queued message shows in the backend's own queue from here.
         _pending = null;
         state = _view();
+      } else if (_pending?.requestId == id) {
+        _awaitingEcho = id;
+      }
+      if (_watchAfterReceipt case final attempt?) {
+        _retryWatch(generation, attempt);
       }
       return true;
     } on _Superseded {

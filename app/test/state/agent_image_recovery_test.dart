@@ -95,6 +95,25 @@ void main() {
     expect(chat.requests, hasLength(2));
   });
 
+  test('opening a missing picture retries once, shares an in-flight read and then uses the bytes', () async {
+    const key = (_a, 'codex/one', 'picture');
+    expect(await readAgentImage(container, key), isNull);
+    expect(chat.requests, isEmpty);
+    chat.show(_view());
+    await container.pump();
+    expect(await container.read(picture.future), isNull);
+    final pending = Completer<List<int>?>();
+    chat.loadPicture = () => pending.future;
+    final first = readAgentImage(container, key);
+    final second = readAgentImage(container, key);
+    expect(chat.requests, hasLength(2));
+    pending.complete([4, 5]);
+    expect(await first, [4, 5]);
+    expect(await second, [4, 5]);
+    expect(await readAgentImage(container, key), [4, 5]);
+    expect(chat.requests, hasLength(2));
+  });
+
   test('isolates identical session and image ids across hosts', () async {
     chat.loadPicture = () async => [1];
     chat.show(_view());

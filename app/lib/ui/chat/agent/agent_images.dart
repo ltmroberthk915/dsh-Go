@@ -32,9 +32,24 @@ final agentImageProvider = FutureProvider.autoDispose.family<Uint8List?, (HostRe
   final bytes = await ref.read(agentChatProvider.notifier).image(id);
   if (!ref.mounted || bytes == null || !ready.read()) return null;
   ready.close();
-  ref.keepAlive();
+  // Keep recently viewed thumbnails during a quick scroll or reconnection.
+  // After the grace period only mounted rows keep their bytes alive.
+  final lease = ref.keepAlive();
+  final expiry = Timer(const Duration(minutes: 1), lease.close);
+  ref.onDispose(expiry.cancel);
   return Uint8List.fromList(bytes);
 });
+
+/// Opening a missing thumbnail can retry its read. Further taps share that
+/// request. Never look up an old thumbnail against the new chat or Host.
+Future<Uint8List?> readAgentImage(ProviderContainer container, (HostRef, String, String) key) {
+  final provider = agentImageProvider(key);
+  final current = container.read(provider);
+  if (!current.isLoading && current.value == null && container.read(_imageReady((key.$1, key.$2)))) {
+    return container.refresh(provider.future);
+  }
+  return container.read(provider.future);
+}
 
 /// A row of an agent message's pictures; a tap opens the app's viewer.
 class AgentImageStrip extends ConsumerWidget {
@@ -58,23 +73,29 @@ class AgentImageStrip extends ConsumerWidget {
           host: host,
           session: session,
           image: images[index],
-          onTap: () => _open(context, ref, host, session, index),
+          onTap: () => unawaited(_open(context, ref, host, session, index)),
         ),
       ),
     );
   }
 
-  void _open(BuildContext context, WidgetRef ref, HostRef host, String session, int index) {
+  Future<void> _open(BuildContext context, WidgetRef ref, HostRef host, String session, int index) async {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final selected = await readAgentImage(container, (host, session, images[index].id));
+    if (selected == null || !context.mounted || ref.read(activeHostProvider) != host ||
+        ref.read(agentChatProvider).conversationKey != session) return;
     final pictures = <ViewerPicture>[];
-    for (final image in images) {
-      final bytes = ref.read(agentImageProvider((host, session, image.id))).value;
+    var start = 0;
+    for (final (i, image) in images.indexed) {
+      final bytes = i == index ? selected : ref.read(agentImageProvider((host, session, image.id))).value;
       if (bytes == null) continue;
+      if (i == index) start = pictures.length;
       pictures.add(
         ViewerPicture(image: MemoryImage(bytes), name: image.name ?? '${image.id}.png', bytes: () async => bytes),
       );
     }
     if (pictures.isEmpty) return;
-    unawaited(openPictureViewer(context, pictures: pictures, index: index.clamp(0, pictures.length - 1)));
+    unawaited(openPictureViewer(context, pictures: pictures, index: start));
   }
 }
 

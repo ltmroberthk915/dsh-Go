@@ -6,6 +6,7 @@ import 'package:dsh_app/state/agent_transcript_cache.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteTunnelCarrier;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,11 +18,12 @@ class _Host extends ActiveHostController {
 }
 
 class _Relay extends ActiveHostController {
-  _Relay(this.id);
+  _Relay(this.id, {this.computer = false});
   final String id;
+  final bool computer;
 
   @override
-  HostRef build() => HostRef.relay(id);
+  HostRef build() => computer ? HostRef.computer(id) : HostRef.relay(id);
 }
 
 // Exercise the real mux, channel and chat controller. The first link probe
@@ -32,6 +34,8 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   final bool timeoutProbe;
   final refusals = <String>[];
   final operations = <String>[];
+  List<AgentEvent> events = const [];
+  Completer<void>? acceptSubmit;
   late DshMuxFrameHandler _frame;
   late String _watch;
 
@@ -73,7 +77,7 @@ class _Carrier extends DshCarrier implements DshMuxLink {
       emit({'type': 'error', 'error': {'code': refusals.removeAt(0), 'message': 'unavailable'}});
       return;
     }
-    item({'key': key, 'backendId': 'codex', 'sessionId': key.split('/').last, 'cwd': '/w', 'events': []});
+    item({'key': key, 'backendId': 'codex', 'sessionId': key.split('/').last, 'cwd': '/w', 'events': events});
   }
 
   void dropWatch() => _frame({'streamId': _watch, 'type': 'end'});
@@ -81,7 +85,17 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
     expect(endpoint, agentBackendsCallEndpoint);
-    operations.add((args['request'] as Map)['op'] as String);
+    final request = args['request'] as Map;
+    operations.add(request['op'] as String);
+    final gate = acceptSubmit;
+    if (gate != null && request['op'] == 'submit') {
+      await gate.future;
+      final input = request['input'] as Map;
+      events = [
+        {'type': 'user.message', 'seq': 1, 'id': input['clientMessageId'], 'text': input['text']},
+      ];
+      return const RpcOk({'ok': true, 'result': {'accepted': true}});
+    }
     return const RpcError(DshRemoteException('RPC_TIMEOUT', 'unknown outcome'));
   }
 
@@ -95,13 +109,25 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   Future<void> close([int? code, String? reason]) async {}
 }
 
-Future<ProviderContainer> _relay(String id, _Carrier carrier, {bool restore = false}) async {
+class _FallbackCarrier extends _Carrier implements RemoteTunnelCarrier {
+  _FallbackCarrier() : super(timeoutProbe: false);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+Future<ProviderContainer> _relay(String id, _Carrier carrier, {bool restore = false, bool computer = false}) async {
   SharedPreferences.setMockInitialValues({if (restore) 'agent_session.relay.$id.codex': 'codex/one'});
   final client = DshClient.withCarrier(carrier);
   addTearDown(client.close);
-  final connection = HostConnection(client: client, isLocal: false, kind: HostKind.relay, hostId: id);
+  final connection = HostConnection(
+    client: client,
+    isLocal: false,
+    kind: computer ? HostKind.computer : HostKind.relay,
+    hostId: id,
+  );
   final container = ProviderContainer(overrides: [
-    activeHostProvider.overrideWith(() => _Relay(id)),
+    activeHostProvider.overrideWith(() => _Relay(id, computer: computer)),
     activeAgentBackendProvider.overrideWithValue('codex'),
     agentBackendsConnectionProvider.overrideWithValue(connection),
     agentTranscriptCacheProvider.overrideWithValue(
@@ -139,6 +165,104 @@ void main() {
 
   setUp(() => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
   const one = AgentSessionSummary(id: 'one', title: 'test', cwd: '/w');
+
+  test('a computer using the remote fallback recovers and keeps its watch over a short pause', () async {
+    final carrier = _FallbackCarrier()..refusals.add('internal');
+    final container = await _relay('fallback', carrier, computer: true);
+    await container.read(agentChatProvider.notifier).resume(one);
+    await _until(() => container.read(agentChatProvider).attached);
+    pause();
+    expect(container.read(agentChatProvider).attached, isTrue);
+    foreground();
+    expect(carrier.operations, ['probe', 'codex/one', 'codex/one']);
+  });
+
+  test('a direct computer never opts in to remote watch retries', () async {
+    final carrier = _Carrier(timeoutProbe: false)..refusals.add('internal');
+    final container = await _relay('direct', carrier, computer: true);
+    await container.read(agentChatProvider.notifier).resume(one);
+    pause();
+    foreground();
+    await Future<void>.delayed(const Duration(milliseconds: 750));
+    expect(carrier.operations, ['probe', 'codex/one']);
+  });
+
+  for (final beforeReceipt in [false, true]) {
+    test('recover a lost echo with one submit, watch fails before receipt = $beforeReceipt', () async {
+      final gate = Completer<void>();
+      final carrier = _Carrier(timeoutProbe: false)..acceptSubmit = gate;
+      final container = await _relay('echo-$beforeReceipt', carrier);
+      final chat = container.read(agentChatProvider.notifier);
+      AgentChatView view() => container.read(agentChatProvider);
+      await chat.resume(one);
+      final sending = chat.send('test message');
+      await _until(() => carrier.operations.contains('submit'));
+      if (!beforeReceipt) {
+        gate.complete();
+        expect(await sending, isTrue);
+      }
+      final id = view().pending!.requestId;
+      carrier.refusals.add('internal');
+      carrier.dropWatch();
+      await _until(() => !view().connected);
+      pause();
+      foreground();
+      await _until(() => view().retryable);
+      if (beforeReceipt) {
+        pause();
+        foreground();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(carrier.operations, ['probe', 'codex/one', 'submit', 'codex/one']);
+        gate.complete();
+        expect(await sending, isTrue);
+      }
+      await _until(() => view().attached && view().pending == null);
+      expect(view().transcript.recorded(id), isTrue);
+      expect(carrier.operations, ['probe', 'codex/one', 'submit', 'codex/one', 'codex/one']);
+    });
+  }
+
+  test('reattaching updates an interior image or caption but preserves equal chat rows', () async {
+    const middle = 32;
+    List<AgentEvent> snapshot(String image, String caption) => [
+      for (var i = 0; i < 65; i++)
+        {
+          'type': 'user.message',
+          'id': 'row-$i',
+          'seq': i + 1,
+          'text': i == middle ? caption : 'text-$i',
+          if (i == middle) 'images': [{'id': image}],
+        },
+    ];
+    final carrier = _Carrier(timeoutProbe: false)..events = snapshot('old', 'first');
+    final container = await _relay('interior', carrier);
+    AgentChatView view() => container.read(agentChatProvider);
+    UserChatItem row() => view().items[middle] as UserChatItem;
+    String picture() => view().transcript.imagesOf(row().key).single.id;
+    Future<void> reconnect(List<AgentEvent> next) async {
+      carrier.events = next;
+      pause();
+      carrier.dropWatch();
+      await _until(() => !view().connected);
+      foreground();
+      await _until(() => view().attached);
+    }
+
+    await container.read(agentChatProvider.notifier).resume(one);
+    expect(picture(), 'old');
+    await reconnect(snapshot('new', 'first'));
+    expect(picture(), 'new');
+    expect(row().text, 'first');
+    await reconnect(snapshot('new', 'corrected'));
+    expect(row().text, 'corrected');
+    expect(picture(), 'new');
+
+    final unchanged = row();
+    final reordered = snapshot('new', 'corrected');
+    reordered[0] = Map.fromEntries(reordered.first.entries.toList().reversed);
+    await reconnect(reordered);
+    expect(row(), same(unchanged));
+  });
 
   test('cold Codex restores only the selected watch and recovers when that watch later drops', () async {
     final carrier = _Carrier(timeoutProbe: false)..refusals.add('internal');
