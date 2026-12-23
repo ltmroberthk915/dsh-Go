@@ -82,8 +82,12 @@ class AgentImageStrip extends ConsumerWidget {
   Future<void> _open(BuildContext context, WidgetRef ref, HostRef host, String session, int index) async {
     final container = ProviderScope.containerOf(context, listen: false);
     final selected = await readAgentImage(container, (host, session, images[index].id));
-    if (selected == null || !context.mounted || ref.read(activeHostProvider) != host ||
-        ref.read(agentChatProvider).conversationKey != session) return;
+    if (selected == null ||
+        !context.mounted ||
+        ref.read(activeHostProvider) != host ||
+        ref.read(agentChatProvider).conversationKey != session) {
+      return;
+    }
     final pictures = <ViewerPicture>[];
     var start = 0;
     for (final (i, image) in images.indexed) {
