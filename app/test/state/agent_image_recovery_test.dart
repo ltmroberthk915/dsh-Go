@@ -29,7 +29,7 @@ AgentChatView _view({String id = 'one', bool connected = true, bool opening = fa
 
 class _Chat extends AgentChatController {
   final requests = <(HostRef, String, String)>[];
-  Future<List<int>?> Function() respond = () async => null;
+  Future<List<int>?> Function() loadPicture = () async => null;
 
   @override
   AgentChatView build() => _view(connected: false);
@@ -39,7 +39,7 @@ class _Chat extends AgentChatController {
   @override
   Future<List<int>?> image(String id) {
     requests.add((ref.read(activeHostProvider), state.session!.key, id));
-    return respond();
+    return loadPicture();
   }
 }
 
@@ -81,7 +81,7 @@ void main() {
     await container.pump();
     expect(chat.requests, [(_a, 'codex/one', 'picture')]);
 
-    chat.respond = () async => [1, 2];
+    chat.loadPicture = () async => [1, 2];
     chat.show(_view(connected: false));
     await container.pump();
     chat.show(_view());
@@ -96,12 +96,12 @@ void main() {
   });
 
   test('isolates identical session and image ids across hosts', () async {
-    chat.respond = () async => [1];
+    chat.loadPicture = () async => [1];
     chat.show(_view());
     await container.pump();
     expect(await container.read(picture.future), [1]);
     host.switchTo(_b);
-    chat.respond = () async => [2];
+    chat.loadPicture = () async => [2];
     await container.pump();
     final other = agentImageProvider((_b, 'codex/one', 'picture'));
     container.listen(other, (_, _) {});
@@ -111,7 +111,7 @@ void main() {
 
   test('drops a late reply when the session changes and never requests the old id from its successor', () async {
     final pending = Completer<List<int>?>();
-    chat.respond = () => pending.future;
+    chat.loadPicture = () => pending.future;
     chat.show(_view());
     await container.pump();
     expect(chat.requests, hasLength(1));
