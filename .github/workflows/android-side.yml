@@ -17,13 +17,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Identify tracked runtime inputs before generating any files
+        id: inputs
+        run: echo "tree=$(git ls-files -s -- runtime app/android/app/src/main/assets/phone | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: runtime
         with:
           path: |
             runtime/out/arm64-v8a
             !runtime/out/arm64-v8a/debug/**
-          key: runtime-v1-${{ hashFiles('runtime/**', 'app/android/app/src/main/assets/phone/**') }}
+          key: runtime-v1-${{ steps.inputs.outputs.tree }}
       - if: steps.runtime.outputs.cache-hit != 'true'
         run: bash runtime/build-runtime.sh arm64-v8a
       - run: python3 -I tooling/check_runtime_bundle.py arm64
@@ -48,15 +51,15 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: |
-          for pkg in dsh_client dsh_remote; do
-            (cd "packages/$pkg" && export PUB_HOSTED_URL=https://pub.flutter-io.cn && dart pub get --enforce-lockfile && dart analyze && dart test --reporter expanded)
-          done
       - working-directory: app
         run: |
           flutter pub get --enforce-lockfile
           flutter analyze --no-pub
           flutter test --no-pub --reporter expanded test/runtime/remote_background_test.dart test/agents/agent_permissions_state_test.dart test/state/agent_chat_rpc_timeout_test.dart test/remote/network_resume_path_test.dart $(find test/remote -name '*agent*test.dart' | sort)
+      - run: |
+          for pkg in dsh_client dsh_remote; do
+            (cd "packages/$pkg" && export PUB_HOSTED_URL=https://pub.flutter-io.cn && dart pub get --enforce-lockfile && dart analyze && dart test --reporter expanded)
+          done
       - run: python3 tooling/check_docs_hygiene.py
   android:
     needs: runtime

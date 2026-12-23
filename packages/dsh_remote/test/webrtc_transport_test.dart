@@ -784,6 +784,28 @@ void main() {
       expect(network.clients, hasLength(1), reason: 'the actually failed TURN pair must not be retried as initial LAN');
     });
 
+    for (final changed in [false, true]) {
+      test('data 4008 after relay fallback uses a fresh route, network changed: $changed', () async {
+        server.relayAttach = true;
+        server.webrtc = false;
+        var routes = RemoteTransportMode.values;
+        account.preferredTransports = () async => routes;
+        final client = await connect();
+        final me = await clientId();
+        final first = host.handshakes.single;
+        expect(client.remoteCarrier!.session!.transport, 'relay');
+        expect(network.clients, isEmpty);
+        server.webrtc = true;
+        if (changed) routes = [RemoteTransportMode.p2p, RemoteTransportMode.turn, RemoteTransportMode.relay];
+        await server.relayAttachments['$first:$me']!.ws.close(4008);
+        await _eventually(() => host.handshakes.length == 2);
+        expect(await client.listSessions(), isEmpty);
+        expect(host.handshakes.last, isNot(first));
+        expect(network.clients, hasLength(changed ? 1 : 0));
+        expect(client.remoteCarrier!.session!.transport, changed ? 'p2p' : 'relay');
+      });
+    }
+
     test('a known native network-route change clears the failed direct-path cooldown', () async {
       var nativeRoute = [
         RemoteTransportMode.lan,

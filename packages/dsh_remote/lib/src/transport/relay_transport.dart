@@ -239,6 +239,12 @@ class RelayTransport implements LeaseAwareTransport {
   // Only matching relay.ready sets data readiness. Data loss invalidates the
   // whole tunnel; the carrier obtains a fresh assignment and Noise session.
   bool _dataReady = false;
+  bool _lostRelayData = false;
+
+  /// Only a previously attached Relay socket ended. Control errors, protocol
+  /// refusals and locally initiated shutdowns never set this route hint.
+  bool get lostRelayData => _lostRelayData;
+
   Completer<void>? _dataOpening;
   Completer<void>? _ready;
   int _heartbeatMs = 25000;
@@ -605,6 +611,7 @@ class RelayTransport implements LeaseAwareTransport {
       },
       onError: (Object _) {
         if (identical(_data, socket)) {
+          _lostRelayData = _dataReady;
           _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket failed.'));
         }
       },
@@ -613,6 +620,7 @@ class RelayTransport implements LeaseAwareTransport {
           // Data loss retires this lifetime, even on 4008. A Control refusal
           // with the same code is handled separately in _onControlClosed.
           final code = socket.closeCode;
+          _lostRelayData = _dataReady;
           _fail(
             RemoteTransportClosed(
               'CONNECTION_FAILED',
@@ -673,6 +681,7 @@ class RelayTransport implements LeaseAwareTransport {
         final opening = _dataOpening;
         if (opening != null && !opening.isCompleted) opening.complete();
       case 'relay.detach':
+        _lostRelayData = _dataReady;
         _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'The Host detached from the Relay node.'));
       case 'ping':
         _sendData('pong', p);

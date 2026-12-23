@@ -1415,7 +1415,16 @@ class RemoteAccount {
             _directCooldown[host.id] = until;
             _turnCooldown[host.id] = until;
           case RemoteTransportMode.relay:
-            break;
+            // The connection may have outlived the initial ICE cooldown.
+            // Recover on a fresh Relay assignment after a data-only loss.
+            // A cooldown-only selection must not refresh its own cooldown.
+            if (transport is RelayTransport &&
+                transport.lostRelayData &&
+                selection.fallbackReason != null &&
+                selection.fallbackReason != RemoteNetworkFallbackReason.directRecentlyFailed) {
+              _directCooldown[host.id] = until;
+              _turnCooldown[host.id] = until;
+            }
         }
       }),
     );
