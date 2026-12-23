@@ -6,6 +6,7 @@ import 'package:dsh_app/state/agent_transcript_cache.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,9 +16,21 @@ class _Host extends ActiveHostController {
   HostRef build() => const HostRef.computer('timeout-host');
 }
 
+class _Relay extends ActiveHostController {
+  _Relay(this.id);
+  final String id;
+
+  @override
+  HostRef build() => HostRef.relay(id);
+}
+
 // Exercise the real mux, channel and chat controller. The first link probe
 // times out, then the Host answers via the per-session watch.
 class _Carrier extends DshCarrier implements DshMuxLink {
+  _Carrier({this.timeoutProbe = true});
+
+  final bool timeoutProbe;
+  final refusals = <String>[];
   final operations = <String>[];
   late DshMuxFrameHandler _frame;
   late String _watch;
@@ -46,7 +59,7 @@ class _Carrier extends DshCarrier implements DshMuxLink {
     final request = (payload['args'] as Map)['request'] as Map;
     if (request.containsKey('node')) {
       operations.add('probe');
-      if (operations.length == 1) {
+      if (timeoutProbe && operations.length == 1) {
         emit({'type': 'error', 'error': {'code': 'RPC_TIMEOUT', 'message': 'stream open deadline'}});
       } else {
         item({'v': 0});
@@ -56,7 +69,11 @@ class _Carrier extends DshCarrier implements DshMuxLink {
     final key = request['key'] as String;
     operations.add(key);
     _watch = streamId;
-    item({'key': key, 'backendId': 'codex', 'sessionId': 'one', 'cwd': '/w', 'events': []});
+    if (refusals.isNotEmpty) {
+      emit({'type': 'error', 'error': {'code': refusals.removeAt(0), 'message': 'unavailable'}});
+      return;
+    }
+    item({'key': key, 'backendId': 'codex', 'sessionId': key.split('/').last, 'cwd': '/w', 'events': []});
   }
 
   void dropWatch() => _frame({'streamId': _watch, 'type': 'end'});
@@ -78,8 +95,106 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   Future<void> close([int? code, String? reason]) async {}
 }
 
+Future<ProviderContainer> _relay(String id, _Carrier carrier, {bool restore = false}) async {
+  SharedPreferences.setMockInitialValues({if (restore) 'agent_session.relay.$id.codex': 'codex/one'});
+  final client = DshClient.withCarrier(carrier);
+  addTearDown(client.close);
+  final connection = HostConnection(client: client, isLocal: false, kind: HostKind.relay, hostId: id);
+  final container = ProviderContainer(overrides: [
+    activeHostProvider.overrideWith(() => _Relay(id)),
+    activeAgentBackendProvider.overrideWithValue('codex'),
+    agentBackendsConnectionProvider.overrideWithValue(connection),
+    agentTranscriptCacheProvider.overrideWithValue(
+      AgentTranscriptCache(root: () async => throw UnsupportedError('no disk in this test')),
+    ),
+  ]);
+  addTearDown(container.dispose);
+  final listener = container.listen(agentChatProvider, (_, _) {});
+  addTearDown(listener.close);
+  await container.pump();
+  return container;
+}
+
+Future<void> _until(bool Function() ready) async {
+  final elapsed = Stopwatch()..start();
+  while (!ready()) {
+    if (elapsed.elapsed > const Duration(seconds: 9)) fail('watch state did not settle');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  void pause() {
+    for (final state in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+  }
+
+  void foreground() {
+    for (final state in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+  }
+
+  setUp(() => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+  const one = AgentSessionSummary(id: 'one', title: 'test', cwd: '/w');
+
+  test('cold Codex restores only the selected watch and recovers when that watch later drops', () async {
+    final carrier = _Carrier(timeoutProbe: false)..refusals.add('internal');
+    final container = await _relay('cold', carrier, restore: true);
+    await _until(() => container.read(agentChatProvider).attached);
+    expect(carrier.operations, ['probe', 'codex/one', 'codex/one']);
+    carrier.refusals.add('internal');
+    carrier.dropWatch();
+    await _until(() => carrier.operations.length >= 5 && container.read(agentChatProvider).attached);
+    expect(carrier.operations, ['probe', 'codex/one', 'codex/one', 'codex/one', 'codex/one']);
+  });
+
+  test('connected but unavailable stops after three retries, then foreground reopens the watch', () async {
+    final carrier = _Carrier(timeoutProbe: false)..refusals.addAll(List.filled(4, 'internal'));
+    final container = await _relay('bounded', carrier);
+    await container.read(agentChatProvider.notifier).resume(one);
+    await _until(() => carrier.operations.length >= 5 && container.read(agentChatProvider).retryable);
+    expect(container.read(agentChatProvider).connected, isTrue);
+    expect(container.read(agentChatProvider).attached, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 650));
+    expect(carrier.operations, ['probe', ...List.filled(4, 'codex/one')]);
+    pause();
+    foreground();
+    await _until(() => container.read(agentChatProvider).attached);
+    expect(carrier.operations, ['probe', ...List.filled(5, 'codex/one')]);
+  });
+
+  test('background cancels a pending watch retry and switching conversations discards it', () async {
+    final carrier = _Carrier(timeoutProbe: false)..refusals.add('internal');
+    final container = await _relay('switch', carrier);
+    final chat = container.read(agentChatProvider.notifier);
+    await chat.resume(one);
+    pause();
+    await Future<void>.delayed(const Duration(milliseconds: 750));
+    expect(carrier.operations, ['probe', 'codex/one']);
+    carrier.refusals.add('internal');
+    foreground();
+    await _until(() => carrier.operations.length >= 3 && container.read(agentChatProvider).retryable);
+    await chat.resume(const AgentSessionSummary(id: 'two', title: 'other', cwd: '/w'));
+    await Future<void>.delayed(const Duration(milliseconds: 750));
+    expect(carrier.operations, ['probe', 'codex/one', 'codex/one', 'codex/two']);
+    expect(container.read(agentChatProvider).sessionId, 'two');
+  });
+
+  for (final code in ['PERMISSION_DENIED', 'agent-backends/not-found', 'WORKSPACE_UNAVAILABLE']) {
+    test('even an identical unavailable message never retries $code', () async {
+      final carrier = _Carrier(timeoutProbe: false)..refusals.add(code);
+      final container = await _relay(code, carrier);
+      await container.read(agentChatProvider.notifier).resume(one);
+      pause();
+      foreground();
+      await Future<void>.delayed(const Duration(milliseconds: 750));
+      expect(carrier.operations, ['probe', 'codex/one']);
+    });
+  }
+
   test('RPC_TIMEOUT retries the watch but never replays an uncertain submit', () async {
     SharedPreferences.setMockInitialValues({});
     final carrier = _Carrier();

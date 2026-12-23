@@ -6,15 +6,32 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../state/agent_backend_state.dart';
+import '../../../state/hosts_state.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
 import '../dsh_ui/dsh_ui_blocks.dart' show ViewerPicture;
 import '../media/media_viewer.dart' show openPictureViewer;
 
-/// An agent image's bytes, fetched from the Host's bridge once per session.
-final agentImageProvider = FutureProvider.autoDispose.family<Uint8List?, (String, String)>((ref, key) async {
-  final bytes = await ref.read(agentChatProvider.notifier).image(key.$2);
-  if (bytes == null) return null;
+// The cached transcript can mount before the Host has registered its image
+// references. Only the attached conversation owns a usable image endpoint.
+final _imageReady = Provider.autoDispose.family<bool, (HostRef, String)>((ref, scope) {
+  final (host, session) = scope;
+  if (ref.watch(activeHostProvider) != host || session.isEmpty) return false;
+  final attached = ref.watch(agentChatProvider.select((v) => v.attached && v.session?.key == session));
+  if (!attached || host.isLocal) return attached;
+  final connection = ref.watch(agentBackendsConnectionProvider);
+  return connection != null && connection.kind == host.kind && connection.hostId == host.id;
+});
+
+/// Retry a missing picture once per attachment, never on a text delta.
+/// A completed image remains cached across reconnects to the same Host.
+final agentImageProvider = FutureProvider.autoDispose.family<Uint8List?, (HostRef, String, String)>((ref, key) async {
+  final (host, session, id) = key;
+  final ready = ref.listen(_imageReady((host, session)), (_, next) => ref.invalidateSelf());
+  if (!ready.read()) return null;
+  final bytes = await ref.read(agentChatProvider.notifier).image(id);
+  if (!ref.mounted || bytes == null || !ready.read()) return null;
+  ready.close();
   ref.keepAlive();
   return Uint8List.fromList(bytes);
 });
@@ -29,23 +46,28 @@ class AgentImageStrip extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final session = ref.watch(agentChatProvider.select((v) => v.session?.key)) ?? '';
+    final host = ref.watch(activeHostProvider);
+    final session = ref.watch(agentChatProvider.select((v) => v.conversationKey)) ?? '';
     return SizedBox(
       height: _height,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: images.length,
         separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) =>
-            _Thumb(session: session, image: images[index], onTap: () => _open(context, ref, session, index)),
+        itemBuilder: (context, index) => _Thumb(
+          host: host,
+          session: session,
+          image: images[index],
+          onTap: () => _open(context, ref, host, session, index),
+        ),
       ),
     );
   }
 
-  void _open(BuildContext context, WidgetRef ref, String session, int index) {
+  void _open(BuildContext context, WidgetRef ref, HostRef host, String session, int index) {
     final pictures = <ViewerPicture>[];
     for (final image in images) {
-      final bytes = ref.read(agentImageProvider((session, image.id))).value;
+      final bytes = ref.read(agentImageProvider((host, session, image.id))).value;
       if (bytes == null) continue;
       pictures.add(
         ViewerPicture(image: MemoryImage(bytes), name: image.name ?? '${image.id}.png', bytes: () async => bytes),
@@ -57,8 +79,9 @@ class AgentImageStrip extends ConsumerWidget {
 }
 
 class _Thumb extends ConsumerWidget {
-  const _Thumb({required this.session, required this.image, required this.onTap});
+  const _Thumb({required this.host, required this.session, required this.image, required this.onTap});
 
+  final HostRef host;
   final String session;
   final AgentImage image;
   final VoidCallback onTap;
@@ -66,7 +89,7 @@ class _Thumb extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
-    final bytes = ref.watch(agentImageProvider((session, image.id)));
+    final bytes = ref.watch(agentImageProvider((host, session, image.id)));
     final ratio = (image.width ?? 4) / (image.height ?? 3);
     final width = (AgentImageStrip._height * ratio).clamp(72.0, 240.0);
     return GestureDetector(

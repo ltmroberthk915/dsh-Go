@@ -326,10 +326,12 @@ class AgentChatView {
     this.loading = false,
     this.stopping = false,
     this.connected = true,
+    bool subscribed = true,
     this.error,
     this.retryable = false,
     this.conversation = 0,
-  }) : transcript = transcript ?? AgentTranscript(),
+  }) : _subscribed = subscribed,
+       transcript = transcript ?? AgentTranscript(),
        items = (transcript ?? AgentTranscript()).items,
        turns = (transcript ?? AgentTranscript()).turns,
        approvals = (transcript ?? AgentTranscript()).approvals,
@@ -383,6 +385,11 @@ class AgentChatView {
 
   bool get started => session != null;
 
+  // An idle chat can retain its transcript and a connected transport while
+  // its watch is parked. Refresh dependent resources only after reattachment.
+  final bool _subscribed;
+  bool get attached => _subscribed && session != null && connected && !opening;
+
   /// A conversation with no process on the Host: what the phone kept of it
   /// is on screen, and its agent starts again with the next message. Looking
   /// at a conversation never starts one.
@@ -416,6 +423,7 @@ class AgentChatView {
     loading: loading,
     stopping: stopping,
     connected: connected,
+    subscribed: _subscribed,
     error: error,
     retryable: retryable,
     conversation: conversation,
@@ -482,6 +490,8 @@ class AgentChatController extends Notifier<AgentChatView> {
   StreamSubscription<AgentChannelPush>? _pushes;
   PendingPrompt? _pending;
   Timer? _retryTimer;
+  Timer? _watchRetry;
+  int? _unavailableGeneration;
   Timer? _flushTimer;
   var _revision = 0;
   var _commandsRevision = 0;
@@ -550,6 +560,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     ref.onDispose(() {
       lifecycle.dispose();
       _cancelPark();
+      _clearWatchRetry();
       _retryTimer?.cancel();
       _cancelFlush();
       _save();
@@ -570,6 +581,7 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// Nothing of a conversation in hand.
   void _blank() {
+    _clearWatchRetry();
     _cancelPark();
     _parked = false;
     _cancelFlush();
@@ -735,13 +747,22 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// conversation has taken it meanwhile. [quiet]: with nothing to show (not
   /// running and nothing kept, or gone from the Host) it is a new chat
   /// without a word.
-  Future<bool> _open(AgentConversation saved, int generation, {required _Wake wake, bool quiet = false}) async {
+  Future<bool> _open(
+    AgentConversation saved,
+    int generation, {
+    required _Wake wake,
+    bool quiet = false,
+    int? watchAttempt,
+  }) async {
     final channel = _channel;
     if (channel == null) return false;
+    _clearWatchRetry();
+    var attaching = true;
     // What the disk kept of it says whether its history has to be fetched.
     final filling = _fill(generation);
     try {
       var attachment = await _attach(channel, saved);
+      attaching = false;
       if (attachment == null) {
         await filling;
         if (!ref.mounted || !identical(channel, _channel) || generation != _generation) return false;
@@ -780,13 +801,50 @@ class AgentChatController extends Notifier<AgentChatView> {
       }
       final pendingMode = _pendingMode;
       _adopt(attachment);
-      if (pendingMode != null && state.mode != pendingMode) await setMode(pendingMode);
+      if (watchAttempt == null && pendingMode != null && state.mode != pendingMode) await setMode(pendingMode);
       return true;
     } catch (error) {
       if (!ref.mounted || !identical(channel, _channel) || generation != _generation) return false;
+      if (attaching &&
+          wake != _Wake.always &&
+          _backend == 'codex' &&
+          _host.kind == HostKind.relay &&
+          state.sessionId == saved.sessionId &&
+          error is DshRemoteException &&
+          error.code == 'internal' &&
+          error.message == 'unavailable') {
+        // A cold Host can accept the transport before Codex is ready. Only
+        // repeat the read-only watch, never preview/resume, mode or submit.
+        _openFailed(saved, error, wake: _Wake.never, quiet: quiet);
+        _unavailableGeneration = generation;
+        final attempt = watchAttempt ?? 0;
+        if (attempt < 3 && !_away) {
+          _watchRetry = Timer(Duration(milliseconds: 500 << attempt), () => _retryWatch(generation, attempt + 1));
+        }
+        return false;
+      }
       _openFailed(saved, error, wake: wake, quiet: quiet);
       return false;
     }
+  }
+
+  bool get _away => switch (WidgetsBinding.instance.lifecycleState) {
+    AppLifecycleState.paused || AppLifecycleState.hidden || AppLifecycleState.detached => true,
+    _ => false,
+  };
+
+  void _clearWatchRetry() {
+    _watchRetry?.cancel();
+    _watchRetry = null;
+    _unavailableGeneration = null;
+  }
+
+  void _retryWatch(int generation, int attempt) {
+    if (!ref.mounted || generation != _generation || _unavailableGeneration != generation || _away) return;
+    final saved = state.saved;
+    if (saved == null || state.session != null || state.opening || _pending != null) return;
+    state = _view(opening: true, loading: true);
+    unawaited(_open(saved, generation, wake: _Wake.never, watchAttempt: attempt));
   }
 
   /// [saved] does not run on the Host: it stays on screen as the phone has it.
@@ -854,6 +912,7 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _background() {
     if (!ref.mounted) return;
+    _watchRetry?.cancel();
     _save();
     unawaited(_cache.flush());
     // Keep an existing remote Codex subscription across short app switches.
@@ -876,6 +935,12 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _foreground() {
     _cancelPark();
+    // The transport stayed connected after the refusal. A normal _reattach
+    // would short-circuit, leaving the saved conversation asleep forever.
+    if (_unavailableGeneration == _generation) {
+      _retryWatch(_generation, 0);
+      return;
+    }
     unawaited(_reattach());
   }
 
@@ -887,10 +952,22 @@ class AgentChatController extends Notifier<AgentChatView> {
     if (_transcript.running || _pending != null || state.approvals.isNotEmpty || state.questions.isNotEmpty) return;
     _parked = true;
     _retryTimer?.cancel();
-    if (session != null && state.connected) unawaited(channel.detach(session.key).catchError((_) {}));
+    if (session != null && state.connected) {
+      state = _view(
+        subscribed: false,
+        opening: state.opening,
+        waking: state.waking,
+        loading: state.loading,
+        stopping: state.stopping,
+        error: state.error,
+        retryable: state.retryable,
+      );
+      unawaited(channel.detach(session.key).catchError((_) {}));
+    }
   }
 
   void _adopt(AgentAttachment attachment) {
+    _clearWatchRetry();
     final session = attachment.session;
     _turn = session.turn;
     // The log already on screen (kept from last time) changes nothing there,
@@ -910,7 +987,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     if (attachment.capabilities.mode case final mode?) _transcript.mode = mode;
     _transcript.syntheticBypass = attachment.capabilities.syntheticBypass;
     _settlePending();
-    state = _view(session: session, saved: null, capabilities: attachment.capabilities, connected: true);
+    state = _view(session: session, saved: null, capabilities: attachment.capabilities, connected: true, subscribed: true);
     if (_parkWhenIdle) _park();
     unawaited(_remember(_conversationOf(session)));
     _save();
@@ -1173,6 +1250,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     Object? saved = _same,
     AgentSessionCapabilities? capabilities,
     bool? connected,
+    bool? subscribed,
     bool? opening,
     bool waking = false,
     bool? loading,
@@ -1195,6 +1273,7 @@ class AgentChatController extends Notifier<AgentChatView> {
       loading: (loading ?? false) && _events.isEmpty,
       stopping: stopping ?? false,
       connected: connected ?? state.connected,
+      subscribed: subscribed ?? state._subscribed,
       error: error,
       retryable: retryable && error != null,
       conversation: _conversation,

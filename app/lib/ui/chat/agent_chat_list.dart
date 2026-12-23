@@ -7,6 +7,7 @@ import '../../plugins/native/native_state.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/attachments.dart' show splitUploadedFiles;
 import '../../state/chat_state.dart' show CommandNotice, PendingPrompt, SendMode;
+import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
 import '../common/bleed.dart';
 import '../features/feature_format.dart' show formatWhen;
@@ -288,18 +289,19 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
   Widget? _sentAttachments(String key, List<String> files) {
     final images = widget.transcript?.imagesOf(key) ?? const [];
     if (images.isEmpty && files.isEmpty) return null;
-    final session = ref.read(agentChatProvider).session?.key ?? '';
+    final host = ref.read(activeHostProvider);
+    final session = ref.read(agentChatProvider).conversationKey ?? '';
     return SentAttachments.held(
       files: [for (final path in files) FileAttachment(name: path.split(RegExp(r'[\\/]')).last)],
       <HeldPicture>[
         for (final image in images)
           (
-            tag: 'agent-img-$session-${image.id}',
+            tag: 'agent-img-${host.hashCode}-$session-${image.id}',
             name: image.name,
             width: image.width,
             height: image.height,
-            watch: (ref) => ref.watch(agentImageProvider((session, image.id))),
-            read: (container) => container.read(agentImageProvider((session, image.id)).future),
+            watch: (ref) => ref.watch(agentImageProvider((host, session, image.id))),
+            read: (container) => container.read(agentImageProvider((host, session, image.id)).future),
           ),
       ],
     );
