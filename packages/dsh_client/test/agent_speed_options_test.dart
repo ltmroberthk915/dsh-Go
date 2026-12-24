@@ -16,7 +16,7 @@ void main() {
             'effortIds': ['low', 'high'],
           },
           {'id': 'legacy', 'label': 'Legacy'},
-          {'id': 'other', 'speedGroup': 'missing-label'},
+          {'id': 'other', 'speedGroup': 'missing-label', 'effortIds': []},
         ],
       },
     });
@@ -24,6 +24,7 @@ void main() {
     expect(options.models.map((o) => o.speedGroup), ['base', 'base', null, null]);
     expect(options.models[1].speedLabel, 'Fast');
     expect(options.models[1].effortIds, ['low', 'high']);
-    expect(options.models[2].effortIds, isEmpty);
+    expect(options.models[2].effortIds, isNull);
+    expect(options.models[3].effortIds, isEmpty);
   });
 }

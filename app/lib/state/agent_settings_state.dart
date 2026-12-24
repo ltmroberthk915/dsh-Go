@@ -135,7 +135,7 @@ class AgentChatDefaults {
           'description': ?option.description,
           'speedGroup': ?option.speedGroup,
           'speedLabel': ?option.speedLabel,
-          if (option.effortIds.isNotEmpty) 'effortIds': option.effortIds,
+          'effortIds': ?option.effortIds,
         },
     ];
     return {

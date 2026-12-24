@@ -37,6 +37,7 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   List<AgentEvent> events = const [];
   Completer<void>? acceptSubmit;
   Completer<bool>? queueReply;
+  Completer<RpcResult>? tuningReply;
   late DshMuxFrameHandler _frame;
   late String _watch;
 
@@ -83,11 +84,23 @@ class _Carrier extends DshCarrier implements DshMuxLink {
 
   void dropWatch() => _frame({'streamId': _watch, 'type': 'end'});
 
+  void push(List<AgentEvent> events, {int? turn}) => _frame({
+    'streamId': _watch,
+    'type': 'item',
+    'value': {
+      'op': 'events',
+      'events': events,
+      'instanceId': 'test',
+      if (turn != null) 'activeTurn': {'turnToken': turn},
+    },
+  });
+
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
     expect(endpoint, agentBackendsCallEndpoint);
     final request = args['request'] as Map;
     operations.add(request['op'] as String);
+    if (request['op'] == 'model' || request['op'] == 'effort') return tuningReply!.future;
     if (request['op'] == 'queue-action') {
       final accepted = await queueReply!.future;
       return RpcOk({'ok': true, 'result': {'accepted': accepted}});
@@ -170,6 +183,94 @@ void main() {
 
   setUp(() => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
   const one = AgentSessionSummary(id: 'one', title: 'test', cwd: '/w');
+  const switched = RpcOk({'ok': true, 'result': {'kind': 'switched'}});
+
+  test('a completed turn clears its live effort and ignores a late speed receipt', () async {
+    final carrier = _Carrier(timeoutProbe: false)..tuningReply = (Completer<RpcResult>()..complete(switched));
+    final container = await _relay('turn-tuning', carrier);
+    final chat = container.read(agentChatProvider.notifier);
+    AgentChatView view() => container.read(agentChatProvider);
+    await chat.resume(one);
+    await _until(() => view().attached);
+    carrier.push([{'type': 'turn.start', 'turn': 1}], turn: 1);
+    await _until(() => view().running);
+    await chat.setEffort('high');
+    expect(view().effort, 'high');
+    carrier.tuningReply = Completer<RpcResult>();
+    final changing = chat.setModel('fast');
+    await _until(() => carrier.operations.contains('model'));
+    carrier.push([
+      {'type': 'turn.end', 'turn': 1},
+      {'type': 'effort.changed', 'effort': null},
+      {'type': 'model.changed', 'model': 'follow'},
+    ]);
+    await _until(() => !view().running);
+    carrier.tuningReply!.complete(switched);
+    await changing;
+    expect(view().effort, isNull);
+    expect(view().model, 'follow');
+  });
+
+  test('a subagent turn does not invalidate the owner tuning receipt', () async {
+    final carrier = _Carrier(timeoutProbe: false)..tuningReply = Completer<RpcResult>();
+    final container = await _relay('lane-tuning', carrier);
+    final chat = container.read(agentChatProvider.notifier);
+    AgentChatView view() => container.read(agentChatProvider);
+    await chat.resume(one);
+    await _until(() => view().attached);
+    final changing = chat.setModel('fast');
+    await _until(() => carrier.operations.contains('model'));
+    carrier.push([
+      {'type': 'turn.start', 'turn': 1, 'parentCallId': 'child'},
+      {'type': 'session.title', 'title': 'updated'},
+    ]);
+    await _until(() => view().title == 'updated');
+    carrier.tuningReply!.complete(switched);
+    await changing;
+    expect(view().model, 'fast');
+  });
+
+  test('a batched turn change invalidates a tuning receipt even without an interrupt target', () async {
+    final carrier = _Carrier(timeoutProbe: false)
+      ..events = [{'type': 'turn.start', 'turn': 1}]
+      ..tuningReply = Completer<RpcResult>();
+    final container = await _relay('observer-tuning', carrier);
+    final chat = container.read(agentChatProvider.notifier);
+    AgentChatView view() => container.read(agentChatProvider);
+    await chat.resume(one);
+    await _until(() => view().attached && view().running);
+    final changing = chat.setEffort('high');
+    await _until(() => carrier.operations.contains('effort'));
+    carrier.push([
+      {'type': 'turn.end', 'turn': 1},
+      {'type': 'effort.changed', 'effort': 'low'},
+      {'type': 'turn.start', 'turn': 2},
+    ]);
+    await _until(() => view().effort == 'low');
+    carrier.tuningReply!.complete(switched);
+    await changing;
+    expect(view().running, isTrue);
+    expect(view().effort, 'low');
+  });
+
+  for (final success in [true, false]) {
+    test('tuning receipt for a previous chat cannot change the new chat, success=$success', () async {
+      final carrier = _Carrier(timeoutProbe: false)..tuningReply = Completer<RpcResult>();
+      final container = await _relay('switched-tuning-$success', carrier);
+      final chat = container.read(agentChatProvider.notifier);
+      AgentChatView view() => container.read(agentChatProvider);
+      await chat.resume(one);
+      await _until(() => view().attached);
+      final changing = chat.setEffort('high');
+      await _until(() => carrier.operations.contains('effort'));
+      await chat.resume(const AgentSessionSummary(id: 'two', title: 'other', cwd: '/w'));
+      await _until(() => view().attached && view().sessionId == 'two');
+      carrier.tuningReply!.complete(success ? switched : const RpcError(DshRemoteException('RPC_TIMEOUT', 'lost')));
+      await changing;
+      expect(view().effort, isNull);
+      expect(view().error, isNull);
+    });
+  }
 
   test('queue controls wait for a Host update and never redirect a stale row', () async {
     final carrier = _Carrier(timeoutProbe: false)

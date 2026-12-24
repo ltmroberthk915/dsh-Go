@@ -503,6 +503,7 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// The running turn as last seen: what 停止 names.
   AgentTurnTarget? _turn;
+  int _turnRevision = 0;
   late HostRef _host;
   late String _backend;
   late AgentTranscriptCache _cache;
@@ -1189,6 +1190,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     switch (push) {
       case AgentEventsPush(:final key, :final events, :final turn, :final reset) when key == state.session?.key:
         final wasRunning = _transcript.running;
+        if (reset || _turn != turn) _turnRevision++;
         _turn = turn;
         if (reset) {
           _transcript.reset(events);
@@ -1231,7 +1233,16 @@ class AgentChatController extends Notifier<AgentChatView> {
         if (pureDelta) {
           _scheduleFlush();
         } else {
-          state = _view(stopping: stopping);
+          var caps = state.capabilities;
+          for (final event in events) {
+            if (event['parentCallId'] != null) continue;
+            // An observer can see a turn end and the next start in one
+            // batch without an interrupt target for either turn.
+            if (turn == null && (event['type'] == 'turn.end' || event['type'] == 'turn.start')) _turnRevision++;
+            // A null effort explicitly clears the previous override.
+            if (event['type'] == 'effort.changed') caps = caps.copyWith(effort: _transcript.effort);
+          }
+          state = _view(stopping: stopping, capabilities: caps);
         }
         if (!_transcript.running) {
           // A turn ended, or a fact arrived between turns (the title): kept.
@@ -1547,12 +1558,38 @@ class AgentChatController extends Notifier<AgentChatView> {
     await _guard(() => _channel!.answerQuestion(key, request.eventId, null));
   }
 
-  // The transcript's value wins in the view, so a change shows at once.
-  Future<void> setModel(String model) => _control((key) async {
-    if (!await _channel!.setModel(key, model)) return;
-    _transcript.model = model;
-    state = _view(capabilities: state.capabilities.copyWith(model: model));
-  });
+  Future<void> setModel(String model) => _tune(model: model);
+
+  Future<void> setEffort(String? effort) => _tune(effort: effort);
+
+  // A live override can expire while its receipt is still in flight.
+  Future<void> _tune({String? model, String? effort}) async {
+    final session = state.session;
+    final channel = _channel;
+    if (session == null || channel == null || !state.attached) return;
+    final generation = _generation;
+    final turn = _turnRevision;
+    final running = state.running;
+    bool current() =>
+        ref.mounted && generation == _generation && identical(_channel, channel) &&
+        identical(state.session, session) && state.attached && _turnRevision == turn && state.running == running;
+    await _guard(() async {
+      if (model != null) {
+        if (!await channel.setModel(session.key, model) || !current()) return;
+        _transcript.model = model;
+      } else {
+        await channel.setEffort(session.key, effort);
+        if (!current()) return;
+        _transcript.effort = effort;
+      }
+      _touched = true;
+      final caps = state.capabilities;
+      state = _view(
+        capabilities: model == null ? caps.copyWith(effort: effort) : caps.copyWith(model: model),
+        stopping: state.stopping,
+      );
+    }, current: current);
+  }
 
   /// Stores a permission mode to apply when this asleep conversation wakes,
   /// without mutating global new-chat defaults.
@@ -1593,12 +1630,6 @@ class AgentChatController extends Notifier<AgentChatView> {
       return message;
     }
   }
-
-  Future<void> setEffort(String? effort) => _control((key) async {
-    await _channel!.setEffort(key, effort);
-    _transcript.effort = effort;
-    state = _view(capabilities: state.capabilities.copyWith(effort: effort));
-  });
 
   /// Only pending.changed can remove a queued row. A timeout is not a
   /// reason to resubmit the message, wake a writer or repeat the operation.
@@ -1781,11 +1812,11 @@ class AgentChatController extends Notifier<AgentChatView> {
     await _open(saved, generation, wake: _Wake.unlessKept);
   }
 
-  Future<void> _guard(Future<void> Function() action, {bool quiet = false}) async {
+  Future<void> _guard(Future<void> Function() action, {bool quiet = false, bool Function()? current}) async {
     try {
       await action();
     } catch (error) {
-      if (!ref.mounted) return;
+      if (!ref.mounted || current?.call() == false) return;
       // Asked of a session the Host has closed meanwhile.
       if (_notLive(error)) _ended();
       if (!quiet) state = _view(error: _describe(error));

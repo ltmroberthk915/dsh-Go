@@ -234,8 +234,8 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
         if (option.speedGroup == null || seen.add(option.speedGroup!))
           if (option.speedGroup != null && option.speedGroup == selected?.speedGroup) selected! else option,
     ];
-    final supported = selected?.effortIds ?? const <String>[];
-    final efforts = caps.efforts.where((e) => supported.isEmpty || supported.contains(e.id)).toList();
+    final supported = selected?.effortIds;
+    final efforts = caps.efforts.where((e) => supported == null || supported.contains(e.id)).toList();
     final effort = grouped || _effort == null ? view.effort : _effort!.$1;
     const inset = SheetTitleBar.inset;
     Widget effortControl() => Column(

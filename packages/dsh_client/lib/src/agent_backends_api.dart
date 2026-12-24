@@ -409,7 +409,7 @@ class AgentOption {
     this.description,
     this.speedGroup,
     this.speedLabel,
-    this.effortIds = const [],
+    this.effortIds,
   });
 
   factory AgentOption.fromJson(Object? json) {
@@ -424,7 +424,7 @@ class AgentOption {
       description: asString(map['description']),
       speedGroup: grouped ? group : null,
       speedLabel: grouped ? speed : null,
-      effortIds: asListOrEmpty(map['effortIds']).whereType<String>().toList(growable: false),
+      effortIds: asList(map['effortIds'])?.whereType<String>().toList(growable: false),
     );
   }
 
@@ -435,7 +435,8 @@ class AgentOption {
   /// Optional presentation hints. The original option id remains the only value sent to the Host.
   final String? speedGroup;
   final String? speedLabel;
-  final List<String> effortIds;
+  /// Null inherits the session's levels. An empty list offers none.
+  final List<String>? effortIds;
 }
 
 /// A slash command the backend offers.
