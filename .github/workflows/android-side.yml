@@ -65,7 +65,7 @@ jobs:
         run: |
           flutter pub get --enforce-lockfile
           flutter analyze --no-pub
-          flutter test --no-pub --reporter expanded test/runtime/remote_background_test.dart test/agents/agent_permissions_state_test.dart test/state/agent_chat_rpc_timeout_test.dart test/state/agent_image_recovery_test.dart test/remote/network_resume_path_test.dart $(find test/remote -name '*agent*test.dart' | sort)
+          flutter test --no-pub --reporter expanded test/widgets/queued_message_bar_test.dart test/runtime/remote_background_test.dart test/agents/agent_permissions_state_test.dart test/state/agent_chat_rpc_timeout_test.dart test/state/agent_image_recovery_test.dart test/remote/network_resume_path_test.dart $(find test/remote -name '*agent*test.dart' | sort)
       - run: python3 tooling/check_docs_hygiene.py
   dart:
     runs-on: ubuntu-24.04

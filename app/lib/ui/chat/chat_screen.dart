@@ -111,6 +111,7 @@ import 'chat_header.dart';
 import 'chat_list.dart';
 import 'composer.dart';
 import 'composer_toast.dart';
+import 'dsh_queued_messages.dart';
 import 'reply_feel.dart';
 import 'dock/chat_dock.dart';
 import 'dock/dock_stack.dart';
@@ -2588,6 +2589,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                         ),
                       ),
                     ),
+                  if (!readOnly && sessionId != null && !_fullscreenDraft)
+                    DshQueuedMessages(key: ValueKey(sessionId), sessionId: sessionId),
                   if (readOnly)
                     const ReadOnlyBar()
                   else
