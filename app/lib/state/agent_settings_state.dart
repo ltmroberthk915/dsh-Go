@@ -128,7 +128,15 @@ class AgentChatDefaults {
 
   Map<String, Object?> toJson() {
     List<Map<String, Object?>> rows(List<AgentOption> options) => [
-      for (final option in options) {'id': option.id, 'label': option.label, 'description': ?option.description},
+      for (final option in options)
+        {
+          'id': option.id,
+          'label': option.label,
+          'description': ?option.description,
+          'speedGroup': ?option.speedGroup,
+          'speedLabel': ?option.speedLabel,
+          if (option.effortIds.isNotEmpty) 'effortIds': option.effortIds,
+        },
     ];
     return {
       'model': ?model,

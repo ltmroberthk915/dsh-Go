@@ -403,17 +403,39 @@ class AgentSessionSummary {
 
 /// A selectable option (a model, a mode, an effort level).
 class AgentOption {
-  const AgentOption({required this.id, required this.label, this.description});
+  const AgentOption({
+    required this.id,
+    required this.label,
+    this.description,
+    this.speedGroup,
+    this.speedLabel,
+    this.effortIds = const [],
+  });
 
   factory AgentOption.fromJson(Object? json) {
     final map = asMapOrEmpty(json);
     final id = asString(map['id']) ?? '';
-    return AgentOption(id: id, label: asString(map['label']) ?? id, description: asString(map['description']));
+    final group = asString(map['speedGroup'])?.trim();
+    final speed = asString(map['speedLabel'])?.trim();
+    final grouped = group != null && group.isNotEmpty && speed != null && speed.isNotEmpty;
+    return AgentOption(
+      id: id,
+      label: asString(map['label']) ?? id,
+      description: asString(map['description']),
+      speedGroup: grouped ? group : null,
+      speedLabel: grouped ? speed : null,
+      effortIds: asListOrEmpty(map['effortIds']).whereType<String>().toList(growable: false),
+    );
   }
 
   final String id;
   final String label;
   final String? description;
+
+  /// Optional presentation hints. The original option id remains the only value sent to the Host.
+  final String? speedGroup;
+  final String? speedLabel;
+  final List<String> effortIds;
 }
 
 /// A slash command the backend offers.

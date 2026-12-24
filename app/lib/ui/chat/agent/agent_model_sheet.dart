@@ -169,16 +169,29 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
   }
 
   Future<void> _pickModel(String id) async {
+    if (_model != null || _effort != null) return;
     Feel.tick();
     setState(() => _model = id);
-    await pickAgentModel(ref, id);
-    if (mounted) setState(() => _model = null);
+    try {
+      await pickAgentModel(ref, id);
+    } finally {
+      if (mounted) setState(() => _model = null);
+    }
   }
 
   Future<void> _pickEffort(String? effort) async {
+    if (_model != null || _effort != null) return;
     setState(() => _effort = (effort,));
     _close?.cancel();
     final settle = AppMotion.reduced(context) ? Duration.zero : AppMotion.standard + const Duration(milliseconds: 120);
+    if (ref.read(agentChatControlsProvider).view.capabilities.models.any((o) => o.speedGroup != null)) {
+      try {
+        await pickAgentEffort(ref, effort);
+      } finally {
+        if (mounted) setState(() => _effort = null);
+      }
+      return;
+    }
     _close = Timer(settle, () {
       if (mounted) Navigator.of(context).maybePop();
     });
@@ -207,10 +220,42 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
     final models = caps.models.isNotEmpty
         ? caps.models
         : [if (view.model case final id?) AgentOption(id: id, label: agentShortModel(id) ?? id)];
-    final model = _model ?? view.model;
-    final efforts = caps.efforts;
-    final effort = _effort == null ? view.effort : _effort!.$1;
+    // Group only options explicitly linked by the Host. Other backends keep the flat picker.
+    final grouped = models.any((option) => option.speedGroup != null);
+    final model = grouped ? view.model : _model ?? view.model;
+    final selected = models.where((option) => option.id == model).firstOrNull;
+    final speeds = [
+      for (final option in models)
+        if (option.speedGroup != null && option.speedGroup == selected?.speedGroup) option,
+    ];
+    final seen = <String>{};
+    final cards = [
+      for (final option in models)
+        if (option.speedGroup == null || seen.add(option.speedGroup!))
+          if (option.speedGroup != null && option.speedGroup == selected?.speedGroup) selected! else option,
+    ];
+    final supported = selected?.effortIds ?? const <String>[];
+    final efforts = caps.efforts.where((e) => supported.isEmpty || supported.contains(e.id)).toList();
+    final effort = grouped || _effort == null ? view.effort : _effort!.$1;
     const inset = SheetTitleBar.inset;
+    Widget effortControl() => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SheetSectionLabel(l10n.viewModelEffort),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: inset),
+          child: SegmentedPill<String?>(
+            height: 40,
+            segments: [
+              PillSegment(null, l10n.commonDefault),
+              for (final e in efforts) PillSegment(e.id, effortLabel(e.id, e.label)),
+            ],
+            selected: efforts.any((e) => e.id == effort) ? effort : null,
+            onChanged: (next) => unawaited(_pickEffort(next)),
+          ),
+        ),
+      ],
+    );
 
     return SafeArea(
       top: false,
@@ -247,13 +292,38 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                 ),
               ),
-            if (models.isNotEmpty) ...[
+            if (grouped) ...[
+              if (_model != null || _effort != null) const LinearProgressIndicator(minHeight: 2),
+              if (speeds.length > 1) ...[
+                SheetSectionLabel(l10n.activityStepSpeed),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: inset),
+                  child: SegmentedPill<String>(
+                    height: 40,
+                    segments: [for (final option in speeds) PillSegment(option.id, option.speedLabel!)],
+                    selected: selected!.id,
+                    onChanged: (id) {
+                      if (id != model) unawaited(_pickModel(id));
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (efforts.isNotEmpty) effortControl(),
+              if (view.error case final error?)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(inset, 8, inset, 0),
+                  child: Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                ),
+              const SizedBox(height: 16),
+            ],
+            if (cards.isNotEmpty) ...[
               SheetSectionLabel(agent),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: inset),
                 child: ModelCardGrid<String>(
                   entries: [
-                    for (final option in models)
+                    for (final option in cards)
                       (
                         value: option.id,
                         key: ValueKey(option.id),
@@ -273,21 +343,9 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
                 ),
               ),
             ],
-            if (efforts.isNotEmpty) ...[
+            if (!grouped && efforts.isNotEmpty) ...[
               if (models.isNotEmpty) const SizedBox(height: 16),
-              SheetSectionLabel(l10n.viewModelEffort),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: inset),
-                child: SegmentedPill<String?>(
-                  height: 40,
-                  segments: [
-                    PillSegment(null, l10n.commonDefault),
-                    for (final e in efforts) PillSegment(e.id, effortLabel(e.id, e.label)),
-                  ],
-                  selected: efforts.any((e) => e.id == effort) ? effort : null,
-                  onChanged: (next) => unawaited(_pickEffort(next)),
-                ),
-              ),
+              effortControl(),
             ],
             const SizedBox(height: 12),
             // As 「管理模型 ›」 under DSH's: the agent's settings, over the sheet.
