@@ -32,6 +32,7 @@ import '../dock/dock_stack.dart';
 import '../dock/goal_bar.dart' show goalHeadline;
 import '../dock/goal_sheet.dart' show showGoalEditor;
 import '../dock/todo_bar.dart';
+import '../queued_message_bar.dart';
 import '../render/ansi_text.dart' show AnsiText;
 import '../run_info.dart' show formatClock, formatSpan;
 import '../usage_sheet.dart' show formatPercent, formatTokens;
@@ -140,12 +141,21 @@ class AgentQueuedSlot extends ConsumerWidget {
     return _QueuedSlot(
       child: queued.isEmpty
           ? null
-          : _QueuedList(
-              items: queued,
-              onResend: (item) {
-                Feel.tick();
-                unawaited(ref.read(agentChatProvider.notifier).send(item.text, steer: item.placement == 'steer'));
-              },
+          : ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .25),
+              child: SingleChildScrollView(
+                primary: false,
+                child: _QueuedList(
+                  items: queued,
+                  onAction: view.attached && !view.stopping
+                      ? (item, steer) => ref.read(agentChatProvider.notifier).queueAction(item, steer: steer)
+                      : null,
+                  onResend: (item) {
+                    Feel.tick();
+                    unawaited(ref.read(agentChatProvider.notifier).send(item.text, steer: item.placement == 'steer'));
+                  },
+                ),
+              ),
             ),
     );
   }
@@ -513,10 +523,11 @@ class _QueuedSlotState extends State<_QueuedSlot> {
 }
 
 class _QueuedList extends StatelessWidget {
-  const _QueuedList({required this.items, required this.onResend});
+  const _QueuedList({required this.items, required this.onResend, required this.onAction});
 
   final List<AgentQueued> items;
   final ValueChanged<AgentQueued> onResend;
+  final Future<bool> Function(AgentQueued, bool)? onAction;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -525,7 +536,16 @@ class _QueuedList extends StatelessWidget {
     children: [
       for (final (index, item) in items.indexed) ...[
         if (index > 0) const SizedBox(height: 6),
-        _QueuedRow(key: ValueKey(item.id), item: item, onResend: item.dropped ? () => onResend(item) : null),
+        if (!item.dropped && item.id.isNotEmpty && (item.canSteer || item.canDelete))
+          QueuedMessageBar(
+            key: ValueKey(item.id),
+            text: item.text,
+            imageCount: item.imageCount,
+            onSteer: item.canSteer && onAction != null ? () => onAction!(item, true) : null,
+            onDelete: item.canDelete && onAction != null ? () => onAction!(item, false) : null,
+          )
+        else
+          _QueuedRow(key: ValueKey(item.id), item: item, onResend: item.dropped ? () => onResend(item) : null),
       ],
     ],
   );

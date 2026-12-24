@@ -487,6 +487,7 @@ class AgentChatController extends Notifier<AgentChatView> {
   static const _streamBatchWindow = Duration(milliseconds: 32);
 
   AgentChannel? _channel;
+  final _queueActions = <(int, String)>{};
   StreamSubscription<AgentChannelPush>? _pushes;
   PendingPrompt? _pending;
   String? _awaitingEcho;
@@ -1598,6 +1599,33 @@ class AgentChatController extends Notifier<AgentChatView> {
     _transcript.effort = effort;
     state = _view(capabilities: state.capabilities.copyWith(effort: effort));
   });
+
+  /// Only pending.changed can remove a queued row. A timeout is not a
+  /// reason to resubmit the message, wake a writer or repeat the operation.
+  Future<bool> queueAction(AgentQueued item, {required bool steer}) async {
+    final channel = _channel;
+    final key = state.session?.key;
+    if (!state.attached || state.stopping || channel == null || key == null ||
+        item.id.isEmpty || item.dropped || !_transcript.queued.contains(item) ||
+        !(steer ? item.canSteer : item.canDelete)) {
+      return false;
+    }
+    final target = (_generation, item.id);
+    if (!_queueActions.add(target)) return false;
+    try {
+      final receipt = await channel.queueAction(key, item.id, steer: steer);
+      if (!ref.mounted || _generation != target.$1 || !identical(_channel, channel) ||
+          !state.attached || state.session?.key != key) {
+        return false;
+      }
+      if (!receipt.accepted && receipt.reason != null) state = _view(error: receipt.reason, stopping: state.stopping);
+      return receipt.accepted;
+    } on Exception {
+      return false;
+    } finally {
+      _queueActions.remove(target);
+    }
+  }
 
   Future<void> compact() => _control((key) => _channel!.compact(key));
 

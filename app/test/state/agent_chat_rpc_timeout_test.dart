@@ -36,6 +36,7 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   final operations = <String>[];
   List<AgentEvent> events = const [];
   Completer<void>? acceptSubmit;
+  Completer<bool>? queueReply;
   late DshMuxFrameHandler _frame;
   late String _watch;
 
@@ -87,6 +88,10 @@ class _Carrier extends DshCarrier implements DshMuxLink {
     expect(endpoint, agentBackendsCallEndpoint);
     final request = args['request'] as Map;
     operations.add(request['op'] as String);
+    if (request['op'] == 'queue-action') {
+      final accepted = await queueReply!.future;
+      return RpcOk({'ok': true, 'result': {'accepted': accepted}});
+    }
     final gate = acceptSubmit;
     if (gate != null && request['op'] == 'submit') {
       await gate.future;
@@ -165,6 +170,36 @@ void main() {
 
   setUp(() => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
   const one = AgentSessionSummary(id: 'one', title: 'test', cwd: '/w');
+
+  test('queue controls wait for a Host update and never redirect a stale row', () async {
+    final carrier = _Carrier(timeoutProbe: false)
+      ..events = [
+        {
+          'type': 'pending.changed',
+          'items': [
+            {'id': 'q', 'text': 'queued', 'canDelete': true},
+          ],
+        },
+      ]
+      ..queueReply = Completer<bool>();
+    final container = await _relay('queue-actions', carrier);
+    final chat = container.read(agentChatProvider.notifier);
+    await chat.resume(one);
+    await _until(() => container.read(agentChatProvider).attached);
+    final item = container.read(agentChatProvider).transcript.queued.single;
+    expect(await chat.queueAction(item, steer: true), isFalse);
+    final first = chat.queueAction(item, steer: false);
+    expect(await chat.queueAction(item, steer: false), isFalse);
+    carrier.queueReply!.complete(false);
+    expect(await first, isFalse);
+    expect(container.read(agentChatProvider).transcript.queued.single, same(item));
+    carrier.queueReply = Completer<bool>()..complete(true);
+    expect(await chat.queueAction(item, steer: false), isTrue);
+    expect(container.read(agentChatProvider).transcript.queued.single, same(item));
+    await chat.resume(const AgentSessionSummary(id: 'two', title: 'other', cwd: '/w'));
+    expect(await chat.queueAction(item, steer: false), isFalse);
+    expect(carrier.operations.where((op) => op == 'queue-action'), hasLength(2));
+  });
 
   test('a computer using the remote fallback recovers and keeps its watch over a short pause', () async {
     final carrier = _FallbackCarrier()..refusals.add('internal');

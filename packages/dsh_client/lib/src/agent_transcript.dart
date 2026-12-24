@@ -121,12 +121,23 @@ class AgentCommandOutput {
 /// A message waiting for the running turn (`steer`: told at the next step;
 /// `followup`: after this turn). [dropped]: the backend let it go unsent.
 class AgentQueued {
-  const AgentQueued({required this.id, required this.text, required this.placement, this.dropped = false});
+  const AgentQueued({
+    required this.id,
+    required this.text,
+    required this.placement,
+    this.dropped = false,
+    this.canSteer = false,
+    this.canDelete = false,
+    this.imageCount = 0,
+  });
 
   final String id;
   final String text;
   final String placement;
   final bool dropped;
+  final bool canSteer;
+  final bool canDelete;
+  final int imageCount;
 }
 
 class AgentGoal {
@@ -454,6 +465,12 @@ class AgentTranscript {
               text: asString(item['text']) ?? '',
               placement: asString(item['placement']) ?? 'followup',
               dropped: dropped.contains(item['id']),
+              canSteer: item['canSteer'] == true,
+              canDelete: item['canDelete'] == true,
+              imageCount: switch (asInt(item['imageCount'])) {
+                final int count when count > 0 => count,
+                _ => 0,
+              },
             ),
         ];
         final waiting = {for (final item in items) item.id};

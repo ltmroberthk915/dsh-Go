@@ -370,6 +370,29 @@ void main() {
     );
   });
 
+  test('pending actions follow each Host row, expire on replacement and default off for old Hosts', () {
+    final transcript = AgentTranscript();
+    void push(List<Event> items) => transcript.apply([
+      {'type': 'pending.changed', 'items': items},
+    ]);
+    push([
+      {'id': 'one', 'text': 'same', 'canSteer': true, 'imageCount': 2},
+      {'id': 'two', 'text': 'same', 'canDelete': true, 'imageCount': -1},
+      {'id': 'old', 'text': 'same'},
+      {'id': 'bad', 'canDelete': 'true', 'canSteer': 1, 'imageCount': '1'},
+    ]);
+    expect([for (final q in transcript.queued) (q.id, q.canSteer, q.canDelete, q.imageCount)], [
+      ('one', true, false, 2),
+      ('two', false, true, 0),
+      ('old', false, false, 0),
+      ('bad', false, false, 0),
+    ]);
+    push([{'id': 'one', 'text': 'same'}]);
+    expect(transcript.queued.single.canSteer, isFalse);
+    push([]);
+    expect(transcript.queued, isEmpty);
+  });
+
   test('a queued message that was let go keeps its words until they go out', () {
     Map<String, Object?> queue(List<String> texts, {List<String> dropped = const []}) => {
       'type': 'pending.changed',

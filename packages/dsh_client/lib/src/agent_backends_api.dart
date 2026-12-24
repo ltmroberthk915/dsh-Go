@@ -985,6 +985,13 @@ class AgentChannel {
     }),
   );
 
+  /// Name the existing Host item without resending its input. A WebSocket
+  /// reserves the top-level id for request correlation.
+  Future<AgentSubmitReceipt> queueAction(String key, String itemId, {required bool steer}) async =>
+      AgentSubmitReceipt.fromJson(
+        await request('queue-action', {'key': key, 'itemId': itemId, 'action': steer ? 'steer' : 'delete'}),
+      );
+
   /// Stops [turn] (the one this client saw running); a turn that has
   /// already ended is left alone. Throws when the Host could not confirm the
   /// cancellation; a confirmed one still ends with the turn's own `turn.end`.

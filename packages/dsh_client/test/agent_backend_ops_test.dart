@@ -39,6 +39,41 @@ class _Socket extends StreamView<dynamic> implements WebSocket {
 }
 
 void main() {
+  test('queue actions name only the original item and never replay a lost response', () async {
+    final calls = <Map<String, Object?>>[];
+    final carrier = _RemoteCarrier((endpoint, args) {
+      expect(endpoint, agentBackendsCallEndpoint);
+      final request = (args['request']! as Map).cast<String, Object?>();
+      calls.add(request);
+      if (calls.length == 3) throw const DshTransportException('lost receipt');
+      return {
+        'ok': true,
+        'result': request['action'] == 'steer' ? {'accepted': true} : {'accepted': false, 'reason': 'busy'},
+      };
+    });
+    final client = DshClient.withCarrier(carrier);
+    addTearDown(client.close);
+    final channel = client.openAgentChannel();
+    addTearDown(channel.dispose);
+    Future<AgentSubmitReceipt> send(bool steer) => channel.queueAction('codex/t', 'item', steer: steer);
+    expect((await send(true)).accepted, isTrue);
+    final denied = await send(false);
+    expect((denied.accepted, denied.reason), (false, 'busy'));
+    await expectLater(send(true), throwsA(isA<DshTransportException>()));
+    expect(calls, [
+      for (final action in ['steer', 'delete', 'steer'])
+        {'op': 'queue-action', 'key': 'codex/t', 'itemId': 'item', 'action': action},
+    ]);
+  });
+
+  test('a queue item cannot replace the socket request id or infer success from an empty receipt', () async {
+    final (socket, channel) = fixture();
+    socket.result = <String, Object?>{};
+    expect((await channel.queueAction('codex/t', 'entry', steer: false)).accepted, isFalse);
+    expect(socket.sent.single['id'], isA<int>());
+    expect(socket.sent.single['itemId'], 'entry');
+  });
+
   test('backend auth preserves the host view and names one explicit action per request', () async {
     final (socket, channel) = fixture();
     const base = {'backend': 'codex', 'method': 'device-code', 'command': 'codex login --device-auth', 'login': true};
