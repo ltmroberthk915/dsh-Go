@@ -41,6 +41,7 @@ class AgentChatList extends ConsumerStatefulWidget {
     required this.items,
     required this.turns,
     required this.running,
+    this.syncing = false,
     this.transcript,
     this.approvals = const [],
     this.questions = const [],
@@ -67,6 +68,7 @@ class AgentChatList extends ConsumerStatefulWidget {
   final List<ChatItem> items;
   final List<TurnTrace> turns;
   final bool running;
+  final bool syncing;
 
   /// Compactions, command output and images come from here.
   final AgentTranscript? transcript;
@@ -276,6 +278,7 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
     return ChatRowList(
       rows: rows,
       buildRow: _row,
+      syncing: widget.syncing,
       turns: widget.turns,
       waiting: widget.readOnly ? 0 : widget.approvals.length + widget.questions.length,
       topInset: widget.topPadding,

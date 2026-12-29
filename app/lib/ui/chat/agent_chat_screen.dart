@@ -1135,6 +1135,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                             items: view.items,
                             turns: view.turns,
                             running: view.running,
+                            syncing: !view.attached && view.items.isNotEmpty,
                             transcript: view.transcript,
                             approvals: view.approvals,
                             questions: view.questions,

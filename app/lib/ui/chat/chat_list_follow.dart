@@ -64,6 +64,51 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider {
   /// The next follow overrides the user: they asked for the bottom, or just sent something.
   bool _followNow = false;
 
+  // Android keeps this list when the activity is removed from Recents.
+  // The first visible layout is a snapshot, not a sequence of new arrivals.
+  late final AppLifecycleListener _lifecycle;
+  bool _restoring = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  void _onLifecycle(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      _restoring = true;
+      final catchUp = _gliding && _pinned && !_held;
+      _stopGlide();
+      _followWaiting = false;
+      _fingers = 0;
+      _goingUp = false;
+      if (_scroll.hasClients && (catchUp || _scroll.position.isScrollingNotifier.value)) {
+        // A paused fling would otherwise advance by the entire absence on its next tick.
+        final p = _scroll.position;
+        p.jumpTo(catchUp ? p.maxScrollExtent : p.pixels);
+      }
+    } else if (_restoring && state == AppLifecycleState.resumed) {
+      _restoreLayout();
+    }
+  }
+
+  // A reattached watch can deliver its snapshot after the first visible frame.
+  void _restoreLayout() {
+    _restoring = true;
+    _stopGlide();
+    if (_pinned && !_held && _scroll.hasClients) _follow();
+    _afterFrame(() {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) _restoring = false;
+    });
+  }
+
   /// The fluid tier: following glides to a new line instead of snapping to it. Real
   /// scrolling, so everything else about the list is as it was; the new line only starts
   /// a little lower, behind the composer.
@@ -82,7 +127,7 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider {
   /// Further than this is not a next line: a jump, as before.
   static const _glideReach = 240.0;
 
-  bool get _glidable => _fluid && !_snapNext;
+  bool get _glidable => _fluid && !_snapNext && !_restoring;
 
   void _startGlide() {
     _gliding = true;
@@ -294,6 +339,8 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider {
 
   bool _onScroll(ScrollNotification n) {
     if (n.depth != 0) return false;
+    // Stopping motion on hide is neither a new reading position nor a request for older history.
+    if (_restoring && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return false;
     if (n is UserScrollNotification && n.direction != ScrollDirection.idle) _userTookOver();
     // Dismiss the keyboard only for this list's own drag and a focused text
     // input in its scope. SelectionArea also takes focus, but losing it clears

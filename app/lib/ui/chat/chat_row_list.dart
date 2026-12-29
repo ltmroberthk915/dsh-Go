@@ -29,6 +29,7 @@ class ChatRowList extends ConsumerStatefulWidget {
     super.key,
     required this.rows,
     required this.buildRow,
+    this.syncing = false,
     this.turns = const [],
     this.waiting = 0,
     this.topInset = 0,
@@ -40,6 +41,7 @@ class ChatRowList extends ConsumerStatefulWidget {
 
   final List<ChatRow> rows;
   final Widget Function(ChatRow row) buildRow;
+  final bool syncing;
 
   /// The conversation's turns: where the running one starts (it stays below
   /// the center), and which one just ended.
@@ -131,6 +133,7 @@ class _ChatRowListState extends ConsumerState<ChatRowList> with TickerProviderSt
   @override
   void didUpdateWidget(ChatRowList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncing && !widget.syncing) _restoreLayout();
     if (oldWidget.toTop != widget.toTop) {
       if (oldWidget.toTop?.onTap == _goToTop) oldWidget.toTop?.onTap = null;
       widget.toTop?.onTap = _goToTop;
@@ -176,14 +179,16 @@ class _ChatRowListState extends ConsumerState<ChatRowList> with TickerProviderSt
         _hasNew.value = false;
         _newCount.value = 0;
       });
-    } else if (_pinned && hadSplit) {
+    } else if (_pinned && hadSplit && !_restoring) {
       // 只在眼前这一轮结束时平滑收起。
       _settling.addAll(_ChatListState._turnsSettling(previousTurns, turns));
     }
     if (_settling.isNotEmpty) _ChatListState._settlePieces(_settling, _rows, _index, _afterFrame);
 
     _fresh.removeWhere((key, _) => !_index.containsKey(key));
-    if (_splitChosen) _ChatListState._markFreshRows(_fresh, _rows, _split, previousKeys, hadPending: hadPending);
+    if (_splitChosen && !_restoring) {
+      _ChatListState._markFreshRows(_fresh, _rows, _split, previousKeys, hadPending: hadPending);
+    }
 
     final pending = rows.whereType<PendingRow>().length;
     if (pending > _lastPendingCount) {
