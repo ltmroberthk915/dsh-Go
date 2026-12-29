@@ -233,6 +233,27 @@ void main() {
 
     List<String> types() => [for (final f in clientFrames()) f['type']! as String];
 
+    test('a silent P2P path recovers via Relay when the new network blocks direct ICE', () async {
+      server.webrtcTransports.remove('transport.turn');
+      network.stats = pairStats('srflx', '203.0.113.7', 'srflx', '198.51.100.9');
+      final client = await connect();
+      final carrier = client.remoteCarrier!;
+      expect(carrier.state!.transport, 'p2p');
+      final original = network.clients.single;
+      final recovered = client.mux.generations.firstWhere((g) => g.number > 1);
+
+      // No channel-close event arrives for the old path.
+      host.stallDescribe = true;
+      network.outcome = FakeRtcOutcome.fail;
+      expect(await carrier.probe(timeout: const Duration(milliseconds: 200)), isFalse);
+      host.stallDescribe = false;
+      await recovered.timeout(const Duration(seconds: 5));
+      expect(original.closed, isTrue);
+      expect(carrier.state!.transport, 'relay');
+      expect(host.handshakes, hasLength(2));
+      expect(await client.listSessions(), isEmpty);
+    });
+
     test('offer, ICE both ways, transport.selected, then Noise; traffic on the DataChannel only', () async {
       server.iceServers = [
         {

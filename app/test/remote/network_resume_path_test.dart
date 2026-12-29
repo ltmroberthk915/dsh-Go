@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dsh_app/remote/network_watch.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:flutter/widgets.dart';
@@ -7,6 +11,41 @@ import 'package:flutter_test/flutter_test.dart';
 import 'traffic/fake_host.dart';
 
 void main() {
+  testWidgets('a handoff settles once and resume consumes a pending network kick', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final changes = StreamController<List<ConnectivityResult>>.broadcast(sync: true);
+    var kicks = 0;
+    final sub = networkKicks(changes: changes.stream).listen((_) => kicks++);
+    const wifi = ConnectivityResult.wifi;
+    const mobile = ConnectivityResult.mobile;
+    changes.add([wifi]);
+    changes.add([wifi]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(kicks, 0);
+
+    changes.add([ConnectivityResult.none]);
+    changes.add([wifi, mobile]);
+    changes.add([mobile, wifi]);
+    changes.add([mobile]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(kicks, 1);
+    changes.add([mobile]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(kicks, 1);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    changes.add([wifi]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 1));
+    expect(kicks, 2);
+    changes.add([mobile]);
+    unawaited(sub.cancel());
+    unawaited(changes.close());
+    await tester.pump(const Duration(seconds: 1));
+    expect(changes.hasListener, isFalse);
+    expect(kicks, 2);
+  });
+
   testWidgets('real lifecycle resume reaches the active relay probe and disposal stops it', (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final host = FakeHost();

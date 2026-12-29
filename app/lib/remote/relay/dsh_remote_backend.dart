@@ -37,7 +37,8 @@ class DshRemoteRelayBackend
     bool direct = true,
     Future<RemoteNetworkRoute> Function()? resolveNetworkRoute,
     this._loadCompactHistory,
-  }) : account =
+  }) : _resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute,
+       account =
            account ??
            remote.RemoteAccount(
              secrets: _Secrets(secrets),
@@ -53,12 +54,12 @@ class DshRemoteRelayBackend
            ) {
     this.direct = direct;
     if (account == null) {
-      final resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute;
-      this.account.preferredTransports = () async => transportsForRemoteRoute(await resolveRoute());
+      this.account.preferredTransports = () async => transportsForRemoteRoute(await _resolveRoute());
     }
   }
 
   final remote.RemoteAccount account;
+  final Future<RemoteNetworkRoute> Function() _resolveRoute;
   final Future<bool> Function()? _loadCompactHistory;
   final _loggedSessions = Expando<bool>('logged remote network');
 
@@ -205,7 +206,24 @@ class DshRemoteRelayBackend
   }
 
   @override
-  Future<bool> probe(DshClient client) => client.remoteCarrier?.probe() ?? Future.value(true);
+  Future<bool> probe(DshClient client) {
+    final carrier = client.remoteCarrier;
+    if (carrier == null) return Future.value(true);
+    final session = carrier.session;
+    final check = carrier.probe();
+    if (session == null || pathOf(client) != RelayPath.lan) return check;
+
+    // Android can leave the previous LAN peer open after switching to cellular.
+    // Keep a working peer (including slow, fragmented replies), and only retire
+    // the exact silent session we probed. Its mux owns the fresh handshake.
+    const grace = Duration(seconds: 2);
+    bool silent() => carrier.session == session && !session.isClosed && session.rpc.sinceInbound >= grace;
+    return check.timeout(grace, onTimeout: () async {
+      if (!silent() || await _resolveRoute() != RemoteNetworkRoute.remote || !silent()) return check;
+      await session.close();
+      return false;
+    });
+  }
 
   @override
   RelayPath? pathOf(DshClient client) {
