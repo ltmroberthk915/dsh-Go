@@ -185,6 +185,32 @@ void main() {
   const one = AgentSessionSummary(id: 'one', title: 'test', cwd: '/w');
   const switched = RpcOk({'ok': true, 'result': {'kind': 'switched'}});
 
+  test('background deltas publish once on return but turn completion is immediate', () async {
+    final carrier = _Carrier(timeoutProbe: false);
+    final container = await _relay('quiet-background', carrier);
+    AgentChatView view() => container.read(agentChatProvider);
+    await container.read(agentChatProvider.notifier).resume(one);
+    await _until(() => view().attached);
+    carrier.push([{'type': 'turn.start', 'turn': 1}], turn: 1);
+    await _until(() => view().running);
+    final before = view().revision;
+    pause();
+    carrier.push([{'type': 'assistant.delta', 'text': 'first'}], turn: 1);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(view().revision, before);
+    foreground();
+    expect(view().revision, before + 1);
+    pause();
+    carrier.push([{'type': 'assistant.delta', 'text': 'second'}], turn: 1);
+    carrier.push([{'type': 'turn.end', 'turn': 1}]);
+    await _until(() => !view().running);
+    final ended = view().revision;
+    expect(ended, before + 2);
+    foreground();
+    expect(view().revision, ended);
+    expect(carrier.operations.where((op) => op == 'submit'), isEmpty);
+  });
+
   test('a completed turn clears its live effort and ignores a late speed receipt', () async {
     final carrier = _Carrier(timeoutProbe: false)..tuningReply = (Completer<RpcResult>()..complete(switched));
     final container = await _relay('turn-tuning', carrier);

@@ -199,6 +199,10 @@ class DshMux {
   /// yet answered or cancelled, in arrival order.
   List<HostEvent> get pendingRequests => List.unmodifiable(_pendingRequests.values);
 
+  /// Endpoints only: a connection owner may park recoverable observers, but
+  /// must leave e.g. terminal leases alone.
+  Iterable<String> get activeStreamEndpoints => _streams.values.map((stream) => stream.endpoint);
+
   /// Starts connecting (if needed) and resolves with the first ready generation.
   Future<MuxGeneration> start({Duration? timeout}) => ready(timeout: timeout);
 

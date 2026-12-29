@@ -92,7 +92,6 @@ class EngineScreen extends ConsumerWidget {
     final status = state.status;
     final guest = ref.watch(androidSystemFeaturesProvider);
     final view = EngineStatusView.of(state);
-    final settings = ref.watch(settingsProvider);
     final colors = DshColors.of(context);
     final logHeight = (MediaQuery.sizeOf(context).height * 0.42).clamp(260.0, 520.0);
     final failureCard = EngineFailureCard.visibleFor(status);
@@ -156,7 +155,7 @@ class EngineScreen extends ConsumerWidget {
               children: [
                 SettingsSwitchTile(
                   spot: Spots.autoStart,
-                  value: settings.autoStartLocal,
+                  value: ref.watch(localAutoStartProvider),
                   onChanged: (v) => unawaited(ref.read(settingsProvider.notifier).setAutoStartLocal(v)),
                 ),
                 if (guest) const SafeModeAutoSwitch(icon: null),

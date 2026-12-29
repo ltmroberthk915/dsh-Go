@@ -74,6 +74,8 @@ class RemoteRpcClient {
 
   bool get isClosed => _done.isCompleted;
 
+  bool get hasPendingCalls => _pending.isNotEmpty;
+
   SecureChannel get channel => _channel;
 
   /// Includes authenticated fragments of responses still being assembled.

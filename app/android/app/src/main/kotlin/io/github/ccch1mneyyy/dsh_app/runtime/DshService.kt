@@ -235,7 +235,6 @@ class DshService : Service() {
             turnRunning = AndroidBackgroundProtection.peek()?.isTurnRunning == true,
             phoneTaskActive = PhoneControl.peek()?.hasActiveTask() == true,
             voiceDownloadActive = voiceLine != null,
-            protectionEnabled = AndroidBackgroundProtection.peek()?.isProtectionEnabled == true,
         )
         wakeLockGate.update(needed)
     }
@@ -469,14 +468,12 @@ internal fun dshServiceNeedsWakeLock(
     turnRunning: Boolean,
     phoneTaskActive: Boolean,
     voiceDownloadActive: Boolean,
-    protectionEnabled: Boolean = false,
 ): Boolean = installing ||
     phase == RuntimeController.Phase.INSTALLING ||
     phase == RuntimeController.Phase.STARTING ||
     turnRunning ||
     phoneTaskActive ||
-    voiceDownloadActive ||
-    protectionEnabled
+    voiceDownloadActive
 
 /**
  * Demand-driven WakeLock gate (main-thread / single-threaded caller).

@@ -3,17 +3,27 @@ package io.github.ccch1mneyyy.dsh_app.performance
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import org.json.JSONObject
 
 /** Launch-side adapter shared by the activity shortcut and every engine launch mode. */
 object PerformancePolicy {
     private const val PREFS = "FlutterSharedPreferences"
     private const val MODE = "flutter.performance.mode"
     private const val AUTO_START = "flutter.auto_start_local"
+    private const val ACTIVE_HOST = "flutter.active_host"
+    private const val RESTORE_HOST = "flutter.remote_auto_connect_on_startup"
+
+    // RootGate resolves the effective host later. Only boot early on a local launch.
+    internal fun localLaunch(restore: Boolean, host: String?): Boolean {
+        if (!restore || host == null) return true
+        return runCatching { JSONObject(host).optString("kind") == "local" }.getOrDefault(false)
+    }
 
     /** Facts were read on a worker. Re-read preferences at the decision, never store a derived default. */
     fun autoStart(context: Context, profile: DeviceProfile): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.contains(AUTO_START)) return prefs.getBoolean(AUTO_START, true)
+        if (!localLaunch(prefs.getBoolean(RESTORE_HOST, true), prefs.getString(ACTIVE_HOST, null))) return false
         return PerformanceRules.autoStart(profile.tier, prefs.getString(MODE, null), null, hot(context))
     }
 

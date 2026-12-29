@@ -497,6 +497,7 @@ class AgentChatController extends Notifier<AgentChatView> {
   int? _watchAfterReceipt;
   bool _remoteCodex = false;
   Timer? _flushTimer;
+  bool _flushOnResume = false;
   var _revision = 0;
   var _commandsRevision = 0;
   Completer<void>? _idle;
@@ -566,7 +567,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     final channel = connection.client.openAgentChannel();
     _channel = channel;
     _pushes = channel.pushes.listen(_onPush);
-    final lifecycle = AppLifecycleListener(onResume: _foreground, onPause: _background);
+    final lifecycle = AppLifecycleListener(onResume: _foreground, onPause: _background, onDetach: _detachView);
     ref.onDispose(() {
       lifecycle.dispose();
       _cancelPark();
@@ -929,6 +930,10 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _background() {
     if (!ref.mounted) return;
+    if (_flushTimer != null) {
+      _cancelFlush();
+      _flushOnResume = true;
+    }
     _watchRetry?.cancel();
     _save();
     unawaited(_cache.flush());
@@ -950,8 +955,17 @@ class AgentChatController extends Notifier<AgentChatView> {
     _parkWhenIdle = false;
   }
 
+  void _detachView() {
+    // Removing the task can leave Flutter alive without an Activity.
+    if (!_remoteCodex || !ref.mounted) return;
+    _cancelPark();
+    _parkWhenIdle = true;
+    _park();
+  }
+
   void _foreground() {
     _cancelPark();
+    if (_flushOnResume) state = _view(stopping: state.stopping && _transcript.running);
     // The transport stayed connected after the refusal. A normal _reattach
     // would short-circuit, leaving the saved conversation asleep forever.
     if (_unavailableGeneration == _generation) {
@@ -1172,9 +1186,16 @@ class AgentChatController extends Notifier<AgentChatView> {
   void _cancelFlush() {
     _flushTimer?.cancel();
     _flushTimer = null;
+    _flushOnResume = false;
   }
 
   void _scheduleFlush() {
+    // Continue reducing and saving the stream. Structural events (including
+    // approvals and completion) publish a full view and clear this flag.
+    if (_away) {
+      _flushOnResume = true;
+      return;
+    }
     _flushTimer ??= Timer(_streamBatchWindow, () {
       _flushTimer = null;
       if (ref.mounted) state = _view(stopping: state.stopping && _transcript.running);

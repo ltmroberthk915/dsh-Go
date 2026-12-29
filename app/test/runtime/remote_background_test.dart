@@ -7,18 +7,21 @@ import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteTunnelCarrier;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../packages/dsh_client/test/support/companion_signal_host.dart';
+import '../remote/traffic/fake_host.dart';
 
 const _host = HostRef.ssh('remote');
 const _channel = MethodChannel('io.github.ccch1mneyyy.dsh_app/remote_background');
 
 class _Client extends DshClient {
-  _Client(this.source) : super.withCarrier(source.carrier);
+  _Client(this.source, {DshCarrier? transport}) : super.withCarrier(transport ?? source.carrier);
   final DshClient source;
   final snapshots = <Completer<List<SessionSummary>>>[];
 
@@ -31,6 +34,22 @@ class _Client extends DshClient {
     snapshots.add(read);
     return read.future;
   }
+}
+
+class _Tunnel implements RemoteTunnelCarrier {
+  int sleeps = 0;
+  int wakes = 0;
+  @override
+  bool suspendIfIdle() {
+    sleeps++;
+    return true;
+  }
+
+  @override
+  void resume() => wakes++;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Link implements HostLink {
@@ -78,6 +97,65 @@ List<SessionSummary> _running(String id) => [
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('only a confirmed idle snapshot without background opt-ins releases the remote service', (tester) async {
+    const relay = HostRef.relay('idle');
+    SharedPreferences.setMockInitialValues({ActiveHostController.prefsKey: relay.encode()});
+    final calls = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_channel, (call) async => calls.add('${call.method}:${call.arguments}'));
+    addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.resumed);
+    final host = FakeHost(topLevel: 1, subagents: 0, resident: 1, longTurns: 1);
+    final source = DshClient.withCarrier(FakeTunnelCarrier(host));
+    final tunnel = _Tunnel();
+    final client = _Client(source, transport: tunnel);
+    final link = _Link();
+    final scope = ProviderContainer(overrides: [
+      operatingSystemProvider.overrideWithValue('android'),
+      hostLinkProvider(relay).overrideWithValue(link),
+    ]);
+    scope.listen(remoteBackgroundProvider, (_, _) {});
+    final ready = source.mux.ready();
+    await tester.pump(const Duration(milliseconds: 1));
+    await ready;
+    await scope.read(activeHostProvider.notifier).ready;
+    link.setPhase(HostLinkPhase.connected, client: client);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(calls, ['setRemoteActive:true']);
+    expect(client.snapshots, hasLength(1));
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    await tester.pump(const Duration(minutes: 2));
+    expect(tunnel.sleeps, 0);
+    client.snapshots.single.complete(_running('S0'));
+    await tester.pump(const Duration(minutes: 2));
+    expect(tunnel.sleeps, 0);
+    final options = scope.read(remoteBackgroundOptionsProvider.notifier);
+    await options.setAudio(true);
+    host.emit('api-session/status', ['S0', false]);
+    await tester.pump(const Duration(minutes: 2));
+    expect(tunnel.sleeps, 0);
+    await options.setAudio(false);
+    await tester.pump(const Duration(seconds: 80));
+    expect(tunnel.sleeps, 1);
+    expect(calls.last, 'setRemoteActive:false');
+    link.setPhase(HostLinkPhase.reconnecting);
+    await tester.pump(const Duration(milliseconds: 1));
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    expect(tunnel.wakes, 1);
+    link.setPhase(HostLinkPhase.connected);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(calls.last, 'setRemoteActive:true');
+    scope.dispose();
+    await tester.runAsync(source.close);
+    await tester.runAsync(link.close);
+    await tester.pump();
+  });
 
   test('remote enhancements are opt-in and independent of the remote link signal', () async {
     SharedPreferences.setMockInitialValues({});

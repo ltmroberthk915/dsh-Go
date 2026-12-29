@@ -345,11 +345,20 @@ class _RootGateState extends ConsumerState<RootGate> {
     });
   }
 
-  void _maybeAutoStart() {
+  Future<void> _maybeAutoStart() async {
     if (_autoStartDone) return;
+    // During restoration the host temporarily looks local.
+    if (ref.read(operatingSystemProvider) == 'android' && !ref.read(settingsProvider).autoStartLocalExplicit) {
+      await ref.read(activeHostProvider.notifier).ready;
+      if (!mounted || _autoStartDone || _step != null) return;
+    }
+    if (!ref.read(localAutoStartProvider)) {
+      // Defer the default until the first switch to 本机. A disabled
+      // preference, on the other hand, completes the launch decision.
+      _autoStartDone = !ref.read(settingsProvider).autoStartLocal;
+      return;
+    }
     _autoStartDone = true;
-    final settings = ref.read(settingsProvider);
-    if (!settings.autoStartLocal) return;
     final status = ref.read(localRuntimeProvider).status;
     // After repeated crashes with automatic safe mode off, the failure card
     // waits for the user instead of starting again.
@@ -505,8 +514,11 @@ class _RootGateState extends ConsumerState<RootGate> {
         );
       } else {
         if (!isDesktop && !_autoStartDone) {
+          ref.listen(activeHostProvider.select((host) => host.isLocal), (_, local) {
+            if (local) unawaited(_maybeAutoStart());
+          });
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _maybeAutoStart();
+            if (mounted) unawaited(_maybeAutoStart());
           });
         }
         // The native shell or the web page, by 界面 (ui_mode_state.dart); an
