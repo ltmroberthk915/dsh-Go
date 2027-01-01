@@ -25,10 +25,13 @@ import 'read_list_identity.dart';
 import 'reply_versions_state.dart';
 import 'session_attention_state.dart';
 import 'session_created_state.dart';
+import 'session_search.dart' show folderLabel;
 import 'sessions_state.dart';
+import 'workspace_sessions.dart';
 import 'workspace_tree.dart';
 import 'workspaces_state.dart';
 
+export 'workspace_sessions.dart' show isExternalColdSession, sameWorkspacePath;
 export 'workspace_tree.dart' show normalizeWorkspacePath;
 
 part 'drawer_workspace_filing.dart';
@@ -261,11 +264,11 @@ class DrawerViewController extends Notifier<DrawerView> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(await key);
-      if (_key != key || state.loaded) return;
+      if (!ref.mounted || _key != key || state.loaded) return;
       state = raw == null ? const DrawerView(loaded: true) : DrawerView.fromJson(jsonDecode(raw));
     } catch (_) {
       // No preferences backend (tests) or a damaged entry: start empty.
-      if (_key == key && !state.loaded) state = const DrawerView(loaded: true);
+      if (ref.mounted && _key == key && !state.loaded) state = const DrawerView(loaded: true);
     }
   }
 
@@ -653,29 +656,6 @@ class DrawerScope {
   final String? workspaceLabel;
 }
 
-/// Matches two absolute directory paths for workspace membership, normalizing
-/// trailing separators and Windows drive/UNC slash & case conventions.
-bool sameWorkspacePath(String a, String b) {
-  final left = normalizeWorkspacePath(a);
-  final right = normalizeWorkspacePath(b);
-  return left != null && left == right;
-}
-
-/// True when `session/list` returned a cold row with no projections at all —
-/// the signature of a session written by another DSH process (such as DSH
-/// Desktop) after this `dsh web` loaded its startup caches.
-bool isExternalColdSession(SessionSummary s) =>
-    !s.agentAvailable && s.projectionsKind == null && s.projections.asOfSeq < 0 && s.raw['projections'] == null;
-
-/// Remembers externally-created cold session ids per connection so opening one
-/// in DSH Go (which activates `sequenced` projections without mutating the
-/// stale `workspace/follow` snapshot) does not make it vanish from its workspace.
-final _externalUnindexedProvider = Provider<Set<String>>((ref) {
-  ref.watch(readListIdentityProvider);
-  ref.watch(readListLiveConnectionProvider);
-  return <String>{};
-});
-
 // Only combine the two lists once they belong to the same live host.
 ({List<SessionSummary> rows, WorkspacesState registry})? _workspaceChats(Ref ref) {
   final sessions = ref.watch(sessionsProvider);
@@ -719,7 +699,9 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   final registry = ref.watch(workspacesProvider);
   final registryCurrent = cache.current(registry, identity, connection?.client);
   final workspace = registry.byId(prefs.filterId);
-  final key = prefs.loaded
+  final directory = prefs.directory;
+  // A directory filter must never admit the cached all-conversations projection.
+  final key = prefs.loaded && directory == null
       ? readListKey(identity, ReadListKind.sessions, prefs.filterId == null ? 'all' : 'workspace:${prefs.filterId}')
       : null;
   final validSource = all != null && cache.current(all, identity, connection?.client);
@@ -731,7 +713,9 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       ? ReadListStatus.offline
       : ReadListStatus.updating;
   final pending = ref.watch(workspaceFilterPendingProvider);
-  final workspaceKnown = prefs.filterId == null || registryCurrent && registry.ready && workspace != null;
+  final workspaceKnown = directory != null
+      ? registryCurrent && registry.ready
+      : prefs.filterId == null || registryCurrent && registry.ready && workspace != null;
   if (!validSource || pending || !workspaceKnown || cache.origin(all) != null && !prefs.loaded) {
     final cached = cache.get<CachedSessions>(key);
     if (cached == null) return null;
@@ -754,26 +738,13 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       snapshotAt: cache.snapshotAt(key),
     );
   }
-  // A workspace is selected but its members haven't arrived: wait rather
-  // than flash every conversation.
-  final externalUnindexed = ref.watch(_externalUnindexedProvider);
-  for (final s in all) {
-    if (isExternalColdSession(s)) externalUnindexed.add(s.sessionId);
-  }
-  final members = workspace?.sessionIds.toSet();
-  final claimed = workspace == null ? const <String>{} : {for (final w in registry.workspaces) ...w.sessionIds};
-  final archived = registryCurrent && registry.ready ? registry.archivedSessionIds.toSet() : const <String>{};
-  final inScope = [
-    for (final s in all)
-      if (!archived.contains(s.sessionId) &&
-          (members == null ||
-              members.contains(s.sessionId) ||
-              (!claimed.contains(s.sessionId) &&
-                  externalUnindexed.contains(s.sessionId) &&
-                  s.cwd != null &&
-                  sameWorkspacePath(s.cwd!, workspace!.path))))
-        s,
-  ];
+  final visible = ref.watch(workspaceSessionsProvider);
+  if (visible == null) return null;
+  final inScope = directory != null
+      ? visible.unassigned[directoryKey(directory)] ?? const <SessionSummary>[]
+      : workspace == null
+      ? visible.all
+      : visible.groups[workspace.workspaceId]!;
   final botOwned = ref.watch(dsBotOwnedSessionsProvider);
   final result = DrawerScope(
     sessions: [
@@ -784,11 +755,13 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       for (final s in inScope)
         if (botOwned.contains(s.sessionId)) s,
     ],
-    scoped: workspace != null,
+    scoped: workspace != null || directory != null,
     readOnly: readOnly,
     status: readOnly ? status : ReadListStatus.current,
     snapshotAt: readOnly ? cache.origin(all)?.at : null,
-    workspaceLabel: workspace == null
+    workspaceLabel: directory != null
+        ? folderLabel(directory) ?? appL10n.commonNotSet
+        : workspace == null
         ? null
         : workspace.title.trim().isNotEmpty
         ? workspace.title.trim()
@@ -796,7 +769,7 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   );
   // A workspace baseline also supplies the archived set. Do not cache a
   // partial pre-baseline session list or an unconfirmed membership.
-  if (!result.readOnly && registry.ready && registryCurrent) {
+  if (directory == null && !result.readOnly && registry.ready && registryCurrent) {
     final version = workspace == null ? null : readWorkspaceVersion(workspace);
     if (workspace != null && version == null ||
         result.sessions.length + result.bots.length > ReadListData.maxRows ||
@@ -1128,7 +1101,7 @@ final drawerBlocksProvider = Provider.autoDispose.family<List<DrawerBlock>?, Dat
     projectParents: ref.watch(drawerProjectParentsProvider),
     registryOrder: registry.workspaces,
     collapsedProjects: ref.watch(workspacePrefsProvider.select((p) => p.collapsed)),
-    externalUnindexed: ref.watch(_externalUnindexedProvider),
+    externalUnindexed: ref.watch(externalUnindexedProvider),
     versions: ref.watch(drawerReplyVersionsProvider),
   );
 });

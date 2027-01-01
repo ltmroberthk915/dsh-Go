@@ -40,16 +40,29 @@ SessionSummary externalColdSession(String id, {DateTime? updatedAt}) => SessionS
 });
 
 void main() {
+  test('only an Android computer tunnel slows the silent desktop fallback', () {
+    Duration? interval(HostRef host, {bool tunnel = true}) => HostAlertTracker(
+      host: host,
+      androidTunnel: tunnel,
+      source: FakeAlertSource(),
+      onAlert: (_) {},
+      onWithdraw: (_, _, _) {},
+      onSessionGone: (_, _) {},
+    ).externalPollInterval;
+    const computer = HostRef.computer('pc');
+    expect(interval(computer), const Duration(minutes: 2));
+    expect(interval(computer, tunnel: false), const Duration(seconds: 15));
+    expect(interval(const HostRef.relay('pc')), isNull);
+    expect(interval(HostRef.local), isNull);
+  });
+
   test('computer host polls and alerts for external Desktop turn completions even with frozen updatedAt', () async {
     final source = FakeAlertSource();
     final alerts = <ChatAlert>[];
     final createdAt = DateTime.utc(2026, 12, 18, 9, 12, 47);
 
     // Pre-existing external session already completed turn 1 before connect: initial seed must not alert.
-    source.sessions = [
-      session('normal-1', title: 'Normal'),
-      externalColdSession('ext-1', updatedAt: createdAt),
-    ];
+    source.sessions = [session('normal-1', title: 'Normal'), externalColdSession('ext-1', updatedAt: createdAt)];
     source.outcomes['ext-1'] = outcome(10, 'completed', reply: 'Earlier desktop turn', title: 'Desktop Chat');
 
     final tracker = HostAlertTracker(
@@ -68,7 +81,12 @@ void main() {
     expect(source.lastTurnCalls.toSet(), {'ext-1'}, reason: 'normal indexed session is never probed');
 
     // User sends turn 2 in DSH Desktop: updatedAt stays frozen at createdAt and no SessionStatusEvent arrives.
-    source.outcomes['ext-1'] = outcome(22, 'completed', reply: 'Second turn finished in Desktop', title: 'Desktop Chat');
+    source.outcomes['ext-1'] = outcome(
+      22,
+      'completed',
+      reply: 'Second turn finished in Desktop',
+      title: 'Desktop Chat',
+    );
     for (var i = 0; i < 20 && alerts.isEmpty; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 30));
     }
@@ -287,8 +305,7 @@ void main() {
   test('historical external cold sessions beyond top 5 do not false-alert when promoted into top 5', () async {
     final source = FakeAlertSource()
       ..sessions = [
-        for (var i = 0; i < 6; i++)
-          externalColdSession('ext-$i', updatedAt: DateTime.utc(2026, 12, 18, 9, i)),
+        for (var i = 0; i < 6; i++) externalColdSession('ext-$i', updatedAt: DateTime.utc(2026, 12, 18, 9, i)),
       ];
     for (var i = 0; i < 6; i++) {
       source.outcomes['ext-$i'] = outcome(10 + i, 'completed', reply: 'Old turn $i', title: 'Old $i');
@@ -313,8 +330,7 @@ void main() {
     // Opening ext-5 in DSH Go upgrades it out of external-cold, promoting historical ext-0 into the top 5.
     source.sessions = [
       session('ext-5', title: 'Opened', updatedAt: DateTime.utc(2026, 12, 18, 9, 5)),
-      for (var i = 0; i < 5; i++)
-        externalColdSession('ext-$i', updatedAt: DateTime.utc(2026, 12, 18, 9, i)),
+      for (var i = 0; i < 5; i++) externalColdSession('ext-$i', updatedAt: DateTime.utc(2026, 12, 18, 9, i)),
     ];
     for (var i = 0; i < 20 && !source.lastTurnCalls.contains('ext-0'); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 25));
@@ -336,12 +352,13 @@ void main() {
 
   test('periodic poll self-heals when initial listSessions fails transiently without false alerts', () async {
     var listAttempts = 0;
-    final flaky = _TransientListSource(() {
-      listAttempts++;
-      if (listAttempts == 1) throw const DshTransportException('initial hiccup');
-    })
-      ..sessions = [externalColdSession('ext-1', updatedAt: DateTime.utc(2026, 12, 18, 9, 0))]
-      ..outcomes['ext-1'] = outcome(10, 'completed', reply: 'Before connect', title: 'Desktop');
+    final flaky =
+        _TransientListSource(() {
+            listAttempts++;
+            if (listAttempts == 1) throw const DshTransportException('initial hiccup');
+          })
+          ..sessions = [externalColdSession('ext-1', updatedAt: DateTime.utc(2026, 12, 18, 9, 0))]
+          ..outcomes['ext-1'] = outcome(10, 'completed', reply: 'Before connect', title: 'Desktop');
 
     final alerts = <ChatAlert>[];
     final tracker = HostAlertTracker(

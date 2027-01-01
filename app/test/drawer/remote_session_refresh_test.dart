@@ -1,9 +1,13 @@
 import 'dart:async';
 
 import 'package:dsh_app/runtime/runtime_state.dart';
+import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/drawer_view_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/read_list_cache.dart';
 import 'package:dsh_app/state/read_list_identity.dart';
+import 'package:dsh_app/state/session_list_refresh.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/state/workspaces_state.dart';
@@ -125,6 +129,98 @@ void main() {
     expect(find.byType(CompanionDrawerRow), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('an event read keeps a confirmed empty workspace current until the result lands', (tester) async {
+    final host = _Host(events: true);
+    final container = await _mount(tester, host, ValueNotifier(true));
+    const empty = Workspace(workspaceId: 'empty', title: 'Empty', path: '/empty', sessionIds: []);
+    (container.read(workspacesProvider.notifier) as SwitchWorkspaces).set(
+      const WorkspacesState(status: WorkspacesStatus.ready, workspaces: [empty], archivedSessionIds: ['old']),
+    );
+    (container.read(workspacePrefsProvider.notifier) as SwitchWorkspacePrefs).set('empty');
+    await tester.pumpAndSettle();
+    expect(container.read(drawerScopeProvider)!.sessions, isEmpty);
+    expect(container.read(drawerScopeProvider)!.readOnly, isFalse);
+    host.hold = Completer<void>();
+    host.link!.push({
+      'type': 'emit',
+      'event': 'api-session/status',
+      'args': ['live', false],
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(host.filters, [SessionArchiveFilter.active]);
+    expect(container.read(drawerScopeProvider)!.readOnly, isFalse);
+    host.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(container.read(drawerScopeProvider)!.sessions, isEmpty);
+    expect(container.read(drawerScopeProvider)!.readOnly, isFalse);
+
+    host.hold = Completer<void>();
+    host.link!.push({
+      'type': 'emit',
+      'event': 'api-session/status',
+      'args': ['live', false],
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    host.hold!.completeError(const DshRemoteException('RPC_TIMEOUT', 'slow event read'));
+    await tester.pumpAndSettle();
+    expect(container.read(drawerScopeProvider)!.status, ReadListStatus.failed);
+    await container.read(sessionsProvider.notifier).refresh();
+    await tester.pumpAndSettle();
+    expect(container.read(drawerScopeProvider)!.status, ReadListStatus.current);
+  });
+
+  for (final search in [false, true]) {
+    testWidgets('Codex keeps DSH status edges and reconciles once on ${search ? 'search' : 'DSH'}', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final host = _Host(events: true);
+      final connection = await _connect(host);
+      String? backend = 'codex';
+      final scope = ProviderContainer(
+        overrides: [
+          activeHostProvider.overrideWithBuild((ref, _) => const HostRef.relay('fake-host')),
+          activeConnectionProvider.overrideWithValue(AsyncData(connection)),
+          activeAgentBackendProvider.overrideWith((ref) => backend),
+          readListIdentityProvider.overrideWithValue(null),
+          workspacesProvider.overrideWith(
+            () => SwitchWorkspaces(const WorkspacesState(status: WorkspacesStatus.ready)),
+          ),
+        ],
+      );
+      addTearDown(scope.dispose);
+      scope.listen(sessionsProvider, (_, _) {});
+      await scope.read(sessionsProvider.future);
+      void status(bool running) => host.link!.push({
+        'type': 'emit',
+        'event': 'api-session/status',
+        'args': ['live', running],
+      });
+      status(true);
+      await tester.pump();
+      expect(scope.read(sessionsProvider).requireValue.firstWhere((s) => s.sessionId == 'live').running, isTrue);
+      for (var i = 0; i < 6; i++) {
+        status(false);
+        await tester.pump(const Duration(seconds: 5));
+      }
+      expect(scope.read(sessionsProvider).requireValue.firstWhere((s) => s.sessionId == 'live').running, isFalse);
+      expect(host.argsOf('session/list'), hasLength(1));
+      expect(host.filters, isEmpty);
+      if (search) scope.listen(sessionListRefreshProvider(null), (_, _) {});
+      await tester.pump();
+      if (search) expect(host.argsOf('session/list'), hasLength(2));
+      backend = null;
+      scope.invalidate(activeAgentBackendProvider);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 10));
+      expect(host.argsOf('session/list'), hasLength(2));
+      status(false);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(host.filters, [SessionArchiveFilter.active]);
+    });
+  }
 
   testWidgets('only a visible foreground drawer polls; a slow read cannot overlap the next tick', (tester) async {
     final host = _Host();

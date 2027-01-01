@@ -2858,6 +2858,16 @@ class L10nEn extends L10n {
   String get channelModelOutputType => 'Output type';
 
   @override
+  String get agentCancelUnknown =>
+      'The host did not confirm the stop request. Check whether the reply is still running.';
+
+  @override
+  String get agentCancelReadOnly => 'This turn is read-only here. Stop it on the device where it started.';
+
+  @override
+  String get agentCancelFailed => 'The host could not stop this turn.';
+
+  @override
   String get agentSendSteer => 'Steering';
 
   @override

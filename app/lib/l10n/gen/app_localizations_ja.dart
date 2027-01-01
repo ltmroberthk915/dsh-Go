@@ -2770,6 +2770,15 @@ class L10nJa extends L10n {
   String get channelModelOutputType => '出力形式';
 
   @override
+  String get agentCancelUnknown => 'ホストから停止の確認がありません。応答が続いているか確認してください。';
+
+  @override
+  String get agentCancelReadOnly => 'このターンは閲覧専用です。開始した端末で停止してください。';
+
+  @override
+  String get agentCancelFailed => 'ホストはこのターンを停止できませんでした。';
+
+  @override
   String get agentSendSteer => '割り込み指示中';
 
   @override

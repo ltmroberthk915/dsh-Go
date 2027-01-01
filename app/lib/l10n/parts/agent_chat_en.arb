@@ -1,4 +1,7 @@
 {
+  "agentCancelUnknown": "The host did not confirm the stop request. Check whether the reply is still running.",
+  "agentCancelReadOnly": "This turn is read-only here. Stop it on the device where it started.",
+  "agentCancelFailed": "The host could not stop this turn.",
   "agentSendSteer": "Steering",
   "agentQueued": "Queued",
   "agentCompactedTokens": "Compacted: {before} → {after} tokens",

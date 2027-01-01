@@ -16,6 +16,7 @@ import android.os.PowerManager
 import android.util.Log
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.TASK_LOG_TAG
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.runtime.ApproximateBackgroundLocation
 import io.github.ccch1mneyyy.dsh_app.runtime.DemandWakeLock
@@ -149,11 +150,13 @@ internal class RemoteBackgroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TASK_LOG_TAG, "remote.onTaskRemoved")
         if (running === this) stop()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        Log.i(TASK_LOG_TAG, "remote.onDestroy")
         releaseResources(resetLocationType = false)
         if (running === this) running = null
         super.onDestroy()

@@ -67,6 +67,8 @@ mixin _WorkspaceDownload on DshCarrier implements WorkspaceDownloadCarrier {
         size <= _workspaceTransferLimit(live);
     if (!download && !preview) return null;
     if (size != null && size > _workspaceTransferLimit(live)) throw _fileTooLarge;
+    // The sink can be awaiting disk I/O between RPCs.
+    live._activeTransfers++;
     try {
       final opened = download
           ? asMapOrEmpty(
@@ -98,6 +100,8 @@ mixin _WorkspaceDownload on DshCarrier implements WorkspaceDownloadCarrier {
       if (error.code == 'WORKSPACE_TOO_LARGE') throw _fileTooLarge;
       if (error.code == 'WORKSPACE_CHANGED') throw _fileChanged;
       throw _foldRpcFailure('workspaceFiles/readBytes', error).error;
+    } finally {
+      live._activeTransfers--;
     }
   }
 }

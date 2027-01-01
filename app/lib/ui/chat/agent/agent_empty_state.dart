@@ -113,10 +113,7 @@ class AgentEmptyState extends ConsumerWidget {
     l10n.viewTipSlash,
     l10n.viewTipContextRing,
     if (isDesktop) l10n.desktopTipShortcuts(commandKeysInText('/')) else l10n.viewTipQuickPanel,
-    if (!backendId.startsWith('acp:')) ...[
-      isDesktop ? l10n.desktopTipSteer : l10n.viewTipSteer,
-      l10n.viewTipMidRun,
-    ],
+    if (!backendId.startsWith('acp:')) ...[isDesktop ? l10n.desktopTipSteer : l10n.viewTipSteer, l10n.viewTipMidRun],
   ];
 
   @override
@@ -125,7 +122,7 @@ class AgentEmptyState extends ConsumerWidget {
     final compact = DshThemeStyle.of(context).emptyState.layout == ThemeEmptyLayout.compact;
     // Where the session will start, by its folder's name.
     final history = ref.watch(agentHistoryFoldersProvider.select((s) => s.selected));
-    final workspace = history == null ? ref.watch(selectedWorkspaceProvider) : null;
+    final workspace = history == null && backendId != 'codex' ? ref.watch(selectedWorkspaceProvider) : null;
     final folder = workspace != null
         ? workspaceTitle(workspace)
         : folderLabel(ref.watch(agentChatCwdProvider)) ?? l10n.viewEmptyHostDefaultDirectory;

@@ -273,6 +273,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   Future<DshClient>? _opening;
   bool _closed = false;
   bool _connecting = false;
+  bool _kickPending = false;
   Future<RemoteNetworkStatus?>? _networkInspection;
   int _networkEpoch = 0;
 
@@ -321,6 +322,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     _backoff.reset();
     var last = HostLinkError(HostLinkErrorKind.other, appL10n.commonConnectionFailed, retryable: true);
     while (!_closed) {
+      _kickPending = false;
       try {
         return await _connectOnce();
       } on HostLinkError catch (e) {
@@ -328,8 +330,12 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
       } catch (e) {
         last = HostLinkError(HostLinkErrorKind.other, appL10n.commonConnectionFailed, detail: '$e', retryable: true);
       }
-      if (_closed || !last.retryable || _backoff.exhausted) break;
+      if (_closed || !last.retryable) break;
+      // A kick during discovery or handshake had no backoff timer to skip.
+      if (_kickPending) continue;
+      if (_backoff.exhausted) break;
       final delay = _backoff.next();
+      final waiting = _delay.wait(delay);
       _emit(
         HostLinkStatus(
           HostLinkPhase.reconnecting,
@@ -338,7 +344,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
           nextRetryAt: DateTime.now().add(delay),
         ),
       );
-      await _delay.wait(delay);
+      await waiting;
     }
     _emit(HostLinkStatus(HostLinkPhase.failed, error: last));
     throw last;
@@ -346,6 +352,11 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
 
   Future<DshClient> _connectOnce() async {
     final attempt = ++_attempt;
+    // The old callback is now stale, even if host discovery fails. A later
+    // network kick must not reconnect a client whose events we ignore.
+    final previous = _client;
+    _client = null;
+    if (previous != null) unawaited(previous.close().catchError((_) {}));
     if (!backend.available) {
       throw HostLinkError(HostLinkErrorKind.unavailable, appL10n.remoteUnavailable);
     }
@@ -359,10 +370,8 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     if (!host.online) {
       throw HostLinkError(HostLinkErrorKind.hostOffline, appL10n.remoteErrHostOffline, retryable: true);
     }
-    final previous = _client;
-    _client = null;
-    if (previous != null) unawaited(previous.close().catchError((_) {}));
-    // States from an earlier attempt's client (closing now) are stale.
+    // A new dial selects the current route, consuming any kick during lookup.
+    _kickPending = false;
     (RelayConnectionState, HostLinkError?)? latestState;
     _connecting = true;
     final DshClient client;
@@ -393,6 +402,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
       _onRelayState(state, error);
     } else if (latestState?.$1 != RelayConnectionState.reconnecting) {
       _emit(_connected(client));
+      if (_kickPending && identical(currentClient, client)) kick();
     }
     if (_published) _clients.add(client);
     _published = true;
@@ -473,9 +483,17 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     if (_closed) return;
     if (_status.phase == HostLinkPhase.connected) {
       // The tunnel's health check would notice a dead network only later.
+      _kickPending = false;
       final client = _client;
       if (client != null) unawaited(backend.probe(client).then((_) {}, onError: (_) {}));
+    } else if (_status.isBusy && _opening != null) {
+      _backoff.reset();
+      _kickPending = !_delay.waiting;
+      _delay.skip();
     } else if (_status.phase == HostLinkPhase.reconnecting) {
+      // A terminal refusal can precede the mux's final failed state.
+      // A network change must not clear it and take the connection back.
+      if (_status.error?.retryable == false) return;
       // Cut the wait short: our retry loop's, the relay client's own, or
       // connect afresh when that client is gone.
       if (_opening != null) {
@@ -494,6 +512,17 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   /// fresh connect publishes a new client through [clients].
   @override
   void retry() {
+    if (_closed) return;
+    // The failed status is broadcast synchronously before open() settles.
+    // A resume in that window must not join the already failed attempt.
+    final opening = _opening;
+    final failed = _status;
+    if (opening != null && failed.phase == HostLinkPhase.failed) {
+      opening.whenComplete(() {
+        if (identical(_status, failed) && _opening == null) retry();
+      }).ignore();
+      return;
+    }
     if (currentClient case final connected?) {
       if (backend case final RelayNetworkBackend network) network.retryTransport(connected);
       return;

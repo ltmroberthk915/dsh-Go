@@ -19,6 +19,7 @@ class _PublishingRelay extends FakeRelayBackend {
     stateChanged = onState;
     final client = await super.connectHost(host, onState: onState);
     onState?.call(RelayConnectionState.connected, null);
+    if (created.isCompleted) return client;
     created.complete(client);
     return result.future;
   }
@@ -33,6 +34,51 @@ void main() {
     (RelayConnectionState.disconnected, HostLinkPhase.idle, null),
   ];
 
+  test('a handoff during the handshake probes only the published client, once', () async {
+    final backend = _PublishingRelay();
+    final link = RelayHostLink(backend: backend, hostId: 'mac', resolveHost: () async => sampleRelayHosts.first);
+    addTearDown(link.close);
+    final opening = link.open();
+    final client = await backend.created.future;
+    link.kick();
+    link.kick();
+    expect(backend.probes, 0);
+    backend.result.complete(client);
+    expect(await opening, same(client));
+    expect(link.currentClient, same(client));
+    expect(backend.probes, 1);
+    expect(backend.reconnected, isEmpty);
+    expect(backend.connected, ['mac']);
+  });
+
+  for (final failure in [lost, refused]) {
+    test('a handoff during a failed handshake respects ${failure.kind}', () async {
+      final backend = _PublishingRelay();
+      final link = RelayHostLink(
+        backend: backend,
+        hostId: 'mac',
+        resolveHost: () async => sampleRelayHosts.first,
+        backoff: Backoff(maxAttempts: 0),
+      );
+      addTearDown(link.close);
+      final opening = link.open();
+      final client = await backend.created.future;
+      addTearDown(client.close);
+      link.kick();
+      link.kick();
+      backend.result.completeError(failure);
+      if (failure.retryable) {
+        expect(await opening, isNot(same(client)));
+        expect(backend.connected, ['mac', 'mac']);
+      } else {
+        await expectLater(opening, throwsA(same(failure)));
+        expect(backend.connected, ['mac']);
+      }
+      expect(backend.probes, 0);
+      expect(backend.reconnected, isEmpty);
+    });
+  }
+
   for (final (event, phase, error) in cases) {
     test('ready result cannot overwrite $event before client publication', () async {
       final backend = _PublishingRelay();
@@ -44,6 +90,7 @@ void main() {
       final opening = link.open();
       final client = await backend.created.future;
       addTearDown(client.close);
+      link.kick();
 
       // The backend was ready, but its live state advances before the
       // Future continuation in RelayHostLink can publish the client.
@@ -54,6 +101,8 @@ void main() {
       expect(link.status.phase, phase);
       expect(link.status.error, same(error));
       expect(link.currentClient, isNull);
+      expect(backend.probes, 0, reason: 'a pending kick cannot probe a lost or refused connection');
+      expect(backend.reconnected, isEmpty);
       expect(statuses.where((status) => status.isConnected), isEmpty);
       if (event == RelayConnectionState.reconnecting) {
         expect(link.status.attempt, 1);

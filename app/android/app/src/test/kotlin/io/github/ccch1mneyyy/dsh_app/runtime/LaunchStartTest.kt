@@ -10,12 +10,15 @@ class LaunchStartTest {
     @Test fun aRememberedRemoteHostOnlyAppliesWhenRestoringIt() {
         for (kind in listOf("direct", "relay", "ssh", "computer")) {
             val host = """{"kind":"$kind","id":"lab"}"""
-            assertEquals(true, PerformancePolicy.restoresRemote(true, host))
-            assertEquals(false, PerformancePolicy.restoresRemote(false, host))
+            assertEquals(false, PerformancePolicy.localLaunch(true, host))
+            assertEquals(true, PerformancePolicy.localLaunch(false, host))
         }
-        for (raw in listOf(null, "", "broken", """{"kind":"local","id":"local"}""",
+        assertEquals(true, PerformancePolicy.localLaunch(true, null))
+        assertEquals(true, PerformancePolicy.localLaunch(true, """{"kind":"local","id":"local"}"""))
+        // Leave unreadable records to the Flutter host resolver before starting the runtime.
+        for (raw in listOf("", "broken", """{"kind":"local"}""",
                 """{"kind":"ssh"}""", """{"kind":"ssh","id":""}""", """{"kind":"unknown","id":"lab"}""")) {
-            assertEquals(false, PerformancePolicy.restoresRemote(true, raw))
+            assertEquals(false, PerformancePolicy.localLaunch(true, raw))
         }
     }
 

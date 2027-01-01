@@ -5,6 +5,7 @@ import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/artifact_files.dart';
 import 'package:dsh_app/state/artifacts.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/ui/chat/agent/agent_images.dart';
 import 'package:dsh_app/ui/chat/agent_chat_list.dart';
@@ -161,7 +162,7 @@ void main() {
   testWidgets('old image bytes are released on session change even if identifiers repeat', (tester) async {
     final agent = await _pump(tester);
     final scope = ProviderScope.containerOf(tester.element(find.byType(AgentImageStrip)));
-    final first = agentImageProvider(('demo/one', 'second'));
+    final first = agentImageProvider((scope.read(activeHostProvider), 'demo/one', 'second'));
     expect(scope.read(first).value, isNotNull);
     agent.select('two');
     await pumpFrames(tester);
@@ -172,7 +173,7 @@ void main() {
   testWidgets('a restarted Agent with the same chat and image IDs reads from its new process', (tester) async {
     final agent = await _pump(tester, images: [_images[1]]);
     final scope = ProviderScope.containerOf(tester.element(find.byType(AgentImageStrip)));
-    final provider = agentImageProvider(('demo/one', 'second'));
+    final provider = agentImageProvider((scope.read(activeHostProvider), 'demo/one', 'second'));
     final old = scope.read(provider).requireValue;
     final delayed = Completer<List<int>?>();
     agent.pending = delayed.future;
@@ -244,7 +245,7 @@ void main() {
   testWidgets('offscreen agent images survive a scroll but not a session switch', (tester) async {
     final agent = await _pump(tester, images: [for (var i = 0; i < 30; i++) AgentImage(id: 'photo$i')]);
     final scope = ProviderScope.containerOf(tester.element(find.byType(AgentImageStrip)));
-    final first = agentImageProvider(('demo/one', 'photo0'));
+    final first = agentImageProvider((scope.read(activeHostProvider), 'demo/one', 'photo0'));
     await tester.drag(find.byType(ListView), const Offset(-1260, 0));
     await pumpFrames(tester, 24);
     expect(scope.exists(first), isTrue);
@@ -268,7 +269,7 @@ void main() {
     );
     await pumpFrames(tester);
     final scope = ProviderScope.containerOf(tester.element(find.byType(AgentImageStrip)));
-    final image = agentImageProvider(('demo/one', 'second'));
+    final image = agentImageProvider((scope.read(activeHostProvider), 'demo/one', 'second'));
     final original = scope.read(image).requireValue;
     final delayed = Completer<List<int>?>();
     agent.pending = delayed.future;

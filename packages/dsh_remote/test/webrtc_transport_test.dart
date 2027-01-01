@@ -239,6 +239,27 @@ void main() {
 
     List<String> types() => [for (final f in clientFrames()) f['type']! as String];
 
+    test('a silent P2P path recovers via Relay when the new network blocks direct ICE', () async {
+      server.webrtcTransports.remove('transport.turn');
+      network.stats = pairStats('srflx', '203.0.113.7', 'srflx', '198.51.100.9');
+      final client = await connect();
+      final carrier = client.remoteCarrier!;
+      expect(carrier.state!.transport, 'p2p');
+      final original = network.clients.single;
+      final recovered = client.mux.generations.firstWhere((g) => g.number > 1);
+
+      // No channel-close event arrives for the old path.
+      host.stallDescribe = true;
+      network.outcome = FakeRtcOutcome.fail;
+      expect(await carrier.probe(timeout: const Duration(milliseconds: 200)), isFalse);
+      host.stallDescribe = false;
+      await recovered.timeout(const Duration(seconds: 5));
+      expect(original.closed, isTrue);
+      expect(carrier.state!.transport, 'relay');
+      expect(host.handshakes, hasLength(2));
+      expect(await client.listSessions(), isEmpty);
+    });
+
     test('offer, ICE both ways, transport.selected, then Noise; traffic on the DataChannel only', () async {
       server.iceServers = [
         {
@@ -903,6 +924,28 @@ void main() {
       expect(client.remoteCarrier!.state!.transport, 'relay');
       expect(host.handshakes, hasLength(1));
     });
+
+    for (final changed in [false, true]) {
+      test('data 4008 after relay fallback uses a fresh route, network changed: $changed', () async {
+        server.relayAttach = true;
+        server.webrtc = false;
+        var routes = RemoteTransportMode.values;
+        account.preferredTransports = () async => routes;
+        final client = await connect();
+        final me = await clientId();
+        final first = host.handshakes.single;
+        expect(client.remoteCarrier!.session!.transport, 'relay');
+        expect(network.clients, isEmpty);
+        server.webrtc = true;
+        if (changed) routes = [RemoteTransportMode.p2p, RemoteTransportMode.turn, RemoteTransportMode.relay];
+        await server.relayAttachments['$first:$me']!.ws.close(4008);
+        await _eventually(() => host.handshakes.length == 2);
+        expect(await client.listSessions(), isEmpty);
+        expect(host.handshakes.last, isNot(first));
+        expect(network.clients, hasLength(changed ? 1 : 0));
+        expect(client.remoteCarrier!.session!.transport, changed ? 'p2p' : 'relay');
+      });
+    }
 
     test('a known native network-route change clears the failed direct-path cooldown', () async {
       var nativeRoute = [

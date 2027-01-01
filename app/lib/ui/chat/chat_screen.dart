@@ -127,6 +127,7 @@ import 'dsh_ui/dsh_ui.dart' show dshUiPlainText;
 import 'composer.dart';
 import 'composer_toast.dart';
 import 'assistant_text.dart';
+import 'dsh_queued_messages.dart';
 import 'reply_feel.dart';
 import 'dock/chat_dock.dart';
 import 'dock/dock_stack.dart';
@@ -349,7 +350,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     if (_sendToolbar != null && text != _sendToolbar!.text) {
       setState(() => _sendToolbar = null);
     }
-    final slash = text.trimLeft().startsWith('/') ||
+    final slash =
+        text.trimLeft().startsWith('/') ||
         (value.selection.isCollapsed && inlineSkillStart(text, value.selection.extentOffset) != null);
     if (slash && _slashDraft.value == null) {
       // The first slash opts an otherwise passive history into command discovery.
@@ -1131,8 +1133,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final index = ref.read(replyVersionsProvider).value;
     final bindVersion = index != null && index.host == host && index.needsPrompt(sessionId);
     final owner = _autoRead;
-    final read =
-        owner != null && _readingVisible && mode == SendMode.now && !ref.read(chatProvider(sessionId)).running;
+    final read = owner != null && _readingVisible && mode == SendMode.now && !ref.read(chatProvider(sessionId)).running;
     final roomTask = ref.read(companionSessionFilterProvider)(host, sessionId);
     if (!roomTask && !bindVersion && !read) return chat.send(text, attachments: attachments, mode: mode);
     final container = ProviderScope.containerOf(context, listen: false);
@@ -1445,7 +1446,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             commands: canInsert() ? commands : null,
             files: canStageFiles(ref.read(activeConnectionProvider).value, ref.read(activeHostProvider)),
             sessionId: sessionId,
-            branchCurrent: sessionId != null &&
+            branchCurrent:
+                sessionId != null &&
                 widget.back == null &&
                 !_branching &&
                 ref.read(chatProvider(sessionId).notifier).canBranchCurrent,
@@ -1658,15 +1660,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     if (!mounted || !_drafts.contains(original)) return;
     final owner = ref.read(chatDraftOwnerProvider);
     final key = _draftKey;
-    final edited = await Navigator.of(gallery).push<DraftAttachment>(
-      MaterialPageRoute(builder: (_) => DraftCrop(source: original)),
-    );
+    final edited = await Navigator.of(gallery)
+        .push<DraftAttachment>(MaterialPageRoute(builder: (_) => DraftCrop(source: original)));
     if (edited == null || !gallery.mounted || ModalRoute.isCurrentOf(gallery) != true) return;
     Navigator.pop(gallery);
     if (!mounted || key != _draftKey || ref.read(chatDraftOwnerProvider) != owner) return;
     final index = _drafts.indexOf(original);
     if (index < 0) return;
-    final problem = attachmentProblem(edited) ?? attachmentBudgetProblem(totalAttachmentBytes(_drafts) - original.size, edited);
+    final problem =
+        attachmentProblem(edited) ?? attachmentBudgetProblem(totalAttachmentBytes(_drafts) - original.size, edited);
     if (problem != null) {
       showBriefNotice(context, problem);
       return;
@@ -2939,6 +2941,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                         ),
                       ),
                     ),
+                  if (!readOnly && sessionId != null && !_fullscreenDraft)
+                    DshQueuedMessages(key: ValueKey(sessionId), sessionId: sessionId),
                   if (readOnly)
                     const ReadOnlyBar()
                   else
@@ -3098,11 +3102,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final capsule = generate == null
         ? null
         : ClearOfNotices(
-            child: GenerateCapsule(
-              params: generate,
-              onTap: () => _openGenerateSheet(generate),
-              onExit: _exitGenerate,
-            ),
+            child: GenerateCapsule(params: generate, onTap: () => _openGenerateSheet(generate), onExit: _exitGenerate),
           );
     Widget? pill;
     if (!risk) {
@@ -3231,7 +3231,10 @@ class _ChatComposerHost implements NativeAttachmentComposerHost, NativeBackendCo
 
   @override
   void replaceDraft(String text) {
-    _state._input.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+    _state._input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
     _state._focus.requestFocus();
   }
 

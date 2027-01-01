@@ -389,11 +389,9 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     final external = engine != null;
     void enterConversation() => ref.read(layoutPrefsProvider.notifier).enterConversation();
     ref.listen(currentSessionProvider, (previous, next) {
-      if (next == null || next == previous) return;
-      enterConversation();
-      if (ref.read(activeAgentBackendProvider) != null) {
-        unawaited(ref.read(agentBackendChoiceProvider.notifier).select(null));
-      }
+      // Explicit DSH navigation switches engines in CurrentSessionController.select.
+      // Restoring a background DSH session must leave the agent on screen.
+      if (next != null && next != previous && ref.read(activeAgentBackendProvider) == null) enterConversation();
     });
     ref.listen(activeAgentBackendProvider, (_, _) => enterConversation());
     if (external) {

@@ -18,8 +18,10 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.TASK_LOG_TAG
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneNotificationMarker
 
@@ -148,6 +150,7 @@ class DshService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TASK_LOG_TAG, "local.onTaskRemoved")
         // A separate app task can disappear while the main window is still in use.
         // Never interrupt a runtime install, or treat Home / screen lock as a swipe.
         if (activeService === this && running && installSink == null && !MainActivity.isStarted) {
@@ -245,7 +248,6 @@ class DshService : Service() {
             turnRunning = AndroidBackgroundProtection.peek()?.isTurnRunning == true,
             phoneTaskActive = PhoneControl.peek()?.hasActiveTask() == true,
             voiceDownloadActive = voiceLine != null,
-            protectionEnabled = AndroidBackgroundProtection.peek()?.isProtectionEnabled == true,
         )
         wakeLockGate.update(needed)
     }
@@ -479,14 +481,12 @@ internal fun dshServiceNeedsWakeLock(
     turnRunning: Boolean,
     phoneTaskActive: Boolean,
     voiceDownloadActive: Boolean,
-    protectionEnabled: Boolean = false,
 ): Boolean = installing ||
     phase == RuntimeController.Phase.INSTALLING ||
     phase == RuntimeController.Phase.STARTING ||
     turnRunning ||
     phoneTaskActive ||
-    voiceDownloadActive ||
-    protectionEnabled
+    voiceDownloadActive
 
 /**
  * Demand-driven WakeLock gate (main-thread / single-threaded caller).

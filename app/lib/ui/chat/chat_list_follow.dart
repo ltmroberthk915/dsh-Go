@@ -43,19 +43,15 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider, WidgetsB
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive) return;
     if (state == AppLifecycleState.resumed) {
-      if (!_restoringSnapshot) return;
-      if (_pinned && !_held) _follow();
-      // The first visible layout may contain every arrival since hiding.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) _restoringSnapshot = false;
-      });
+      if (_restoringSnapshot) _restoreLayout();
       return;
     }
-    if (_restoringSnapshot) return;
     _restoringSnapshot = true;
     _fresh.clear();
     _settling.clear();
     _stopGlide();
+    _followWaiting = false;
+    _goingUp = false;
     _fingers = 0;
     for (final position in _scroll.positions.cast<ScrollPositionWithSingleContext>()) {
       if (position.isScrollingNotifier.value) position.goIdle();
@@ -109,6 +105,16 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider, WidgetsB
 
   /// The next follow overrides the user: they asked for the bottom, or just sent something.
   bool _followNow = false;
+
+  // A reattached watch can deliver its snapshot after the first visible frame.
+  void _restoreLayout() {
+    _restoringSnapshot = true;
+    _stopGlide();
+    if (_pinned && !_held) _follow();
+    _afterFrame(() {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) _restoringSnapshot = false;
+    });
+  }
 
   /// The fluid tier: following glides to a new line instead of snapping to it. Real
   /// scrolling, so everything else about the list is as it was; the new line only starts
@@ -340,6 +346,8 @@ mixin _Following<T extends StatefulWidget> on State<T>, TickerProvider, WidgetsB
 
   bool _onScroll(ScrollNotification n) {
     if (n.depth != 0) return false;
+    // Stopping motion on hide is neither a new reading position nor a request for older history.
+    if (_restoringSnapshot && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return false;
     if (n is UserScrollNotification && n.direction != ScrollDirection.idle) _userTookOver();
     // Dismiss the keyboard only for this list's own drag and a focused text
     // input in its scope. SelectionArea also takes focus, but losing it clears

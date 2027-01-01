@@ -74,6 +74,40 @@ void main() {
       expect(server.presenceRequests, 0);
     });
 
+    test('live presence corrects stale offline descriptors at lookup and handshake', () async {
+      server.staleHostOffline = true;
+      final target = await signInAndFindHost();
+      expect(target.online, isTrue);
+      expect((await account.resolveHost(target.id))!.online, isTrue);
+      final client = await account.connectHost(target, muxOptions: fastMux);
+      expect(await client.listSessions(), hasLength(1));
+      expect(server.presenceRequests, 3);
+      expect(host.handshakes, hasLength(1));
+    });
+
+    test('legacy servers without presence retain their explicit offline verdict', () async {
+      await host.goOffline();
+      server.presenceErrorStatus = 404;
+      server.presenceError = 'METHOD_NOT_FOUND';
+      expect((await signInAndFindHost()).online, isFalse);
+      expect(server.presenceRequests, 1);
+      expect(host.handshakes, isEmpty);
+    });
+
+    test('a denied presence lookup never connects or reuses a stale verdict', () async {
+      final target = await signInAndFindHost();
+      server.staleHostOffline = true;
+      server.presenceErrorStatus = 403;
+      server.presenceError = 'MEMBERSHIP_REQUIRED';
+      final connects = server.controlConnects;
+      await expectLater(
+        account.connectHost(target, muxOptions: fastMux),
+        throwsA(isA<RemoteConnectException>().having((e) => e.code, 'code', 'MEMBERSHIP_REQUIRED')),
+      );
+      expect(server.controlConnects, connects);
+      expect(host.handshakes, isEmpty);
+    });
+
     test('presence outage reports its cause instead of a false offline listing', () async {
       server.separatePresence = true;
       server.presenceError = 'CONNECTION_FAILED';

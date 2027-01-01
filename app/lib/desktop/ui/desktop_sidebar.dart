@@ -30,8 +30,8 @@ import '../../state/agent_known_state.dart';
 import '../../state/agent_live_state.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/hive_state.dart';
-import '../../state/update_state.dart';
 import '../../state/workspaces_state.dart';
+import '../../state/update_state.dart';
 import '../../ui/chat/agent/agent_mark.dart';
 import '../../ui/common/scroll_edge_fade.dart';
 import '../../ui/common/status_dot.dart';
@@ -153,10 +153,7 @@ class DesktopSidebar extends ConsumerWidget {
                     Positioned(
                       top: 0,
                       left: iconCentre - DesktopKey.defaultSize / 2,
-                      child: Opacity(
-                        opacity: ((f - 0.5) * 2).clamp(0.0, 1.0),
-                        child: collapsedNewChat,
-                      ),
+                      child: Opacity(opacity: ((f - 0.5) * 2).clamp(0.0, 1.0), child: collapsedNewChat),
                     ),
                 ],
               );
@@ -217,10 +214,7 @@ class _Nav extends ConsumerWidget {
               decoration: BoxDecoration(
                 color: sessionSelectionColor(context),
                 borderRadius: AppShape.radiusSm,
-                border: Border.all(
-                  color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.14),
-                  width: 0.5,
-                ),
+                border: Border.all(color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.14), width: 0.5),
               ),
             ),
           ),
@@ -284,10 +278,7 @@ class _NavRow extends StatelessWidget {
           ),
         ),
         if (count case final count?)
-          Text(
-            count,
-            style: AppType.tabular(theme.textTheme.labelSmall!.copyWith(color: colors.textTertiary)),
-          ),
+          Text(count, style: AppType.tabular(theme.textTheme.labelSmall!.copyWith(color: colors.textTertiary))),
       ],
     );
     final row = DesktopHover(
@@ -361,7 +352,7 @@ class _Chats extends ConsumerWidget {
         ref.watch(drawerSelectionProvider.select((s) => s != null)) &&
         ref.watch(drawerScopeProvider)?.readOnly != true;
     final ready = ref.watch(workspacesProvider.select((s) => s.ready));
-    final switcher = ready || (external && hasAgentFolders(ref)) || ref.watch(drawerScopeProvider)?.readOnly == true;
+    final switcher = ref.watch(workspaceSwitcherVisibleProvider);
     return Material(
       type: MaterialType.transparency,
       child: Column(
@@ -441,9 +432,7 @@ class DesktopAgentSwitcher extends ConsumerWidget {
     // populates without requiring a visit to AgentsPage first.
     final backends = ref.watch(agentBackendsProvider.select((s) => s.value?.backends));
     final known = ref.watch(knownAgentsProvider);
-    final effectiveKnown = known.isNotEmpty
-        ? known
-        : knownAgentsFromBackends(backends ?? const <AgentBackendInfo>[]);
+    final effectiveKnown = known.isNotEmpty ? known : knownAgentsFromBackends(backends ?? const <AgentBackendInfo>[]);
     final hasNativeDsh = ref.watch(activeHostHasNativeDshProvider);
     final options = resolveAgentEngineOptions(
       known: effectiveKnown,
@@ -522,22 +511,13 @@ class _SidebarDivider extends StatelessWidget {
         Theme.of(context).colorScheme.outlineVariant.withValues(alpha: 0.45);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: DesktopSidebar.edge),
-      child: SizedBox(
-        height: 0.5,
-        child: ColoredBox(color: hairline),
-      ),
+      child: SizedBox(height: 0.5, child: ColoredBox(color: hairline)),
     );
   }
 }
 
 class _DesktopAgentPill extends StatelessWidget {
-  const _DesktopAgentPill({
-    super.key,
-    required this.option,
-    required this.selected,
-    required this.onTap,
-    this.tone,
-  });
+  const _DesktopAgentPill({super.key, required this.option, required this.selected, required this.onTap, this.tone});
 
   final AgentEngineOption option;
   final bool selected;
@@ -553,10 +533,8 @@ class _DesktopAgentPill extends StatelessWidget {
     final dark = theme.brightness == Brightness.dark;
     final surfaces = DshSurfaces.maybeOf(context);
     final pillSurface =
-        surfaces?.pill.fill ??
-        (dark ? Colors.white.withValues(alpha: 0.08) : Colors.white.withValues(alpha: 0.72));
-    final hairline =
-        surfaces?.pill.hairline ?? scheme.outlineVariant.withValues(alpha: dark ? 0.34 : 0.55);
+        surfaces?.pill.fill ?? (dark ? Colors.white.withValues(alpha: 0.08) : Colors.white.withValues(alpha: 0.72));
+    final hairline = surfaces?.pill.hairline ?? scheme.outlineVariant.withValues(alpha: dark ? 0.34 : 0.55);
     final ink = selected ? scheme.surface : scheme.onSurface.withValues(alpha: dark ? 0.84 : 0.78);
     final rest = selected
         ? scheme.onSurface
@@ -626,7 +604,8 @@ class _UpdatePill extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final update = ref.watch(appUpdateProvider);
-    final show = update.hasUpdate &&
+    final show =
+        update.hasUpdate &&
         update.asset != null &&
         (!update.isSkipped || update.busy || update.task == UpdateTaskPhase.ready);
     if (!show) return const SizedBox.shrink();
@@ -637,9 +616,10 @@ class _UpdatePill extends ConsumerWidget {
     final dark = theme.brightness == Brightness.dark;
     final version = update.latest!.version.name;
     final label = switch (update.task) {
-      UpdateTaskPhase.downloading => update.progress == null
-          ? l10n.updateTileDownloading
-          : l10n.updateTileDownloadingPercent((update.progress! * 100).floor()),
+      UpdateTaskPhase.downloading =>
+        update.progress == null
+            ? l10n.updateTileDownloading
+            : l10n.updateTileDownloadingPercent((update.progress! * 100).floor()),
       UpdateTaskPhase.verifying => l10n.updateTileVerifying,
       UpdateTaskPhase.ready => l10n.desktopUpdateReadyPill(version),
       UpdateTaskPhase.installing => l10n.updateTileInstalling,
@@ -649,7 +629,8 @@ class _UpdatePill extends ConsumerWidget {
     final rest = scheme.primary.withValues(alpha: dark ? 0.14 : 0.09);
     final border = BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.34 : 0.24), width: 0.75);
     final hoverBorder = BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.56 : 0.44), width: 0.9);
-    final busy = update.task == UpdateTaskPhase.downloading ||
+    final busy =
+        update.task == UpdateTaskPhase.downloading ||
         update.task == UpdateTaskPhase.verifying ||
         update.task == UpdateTaskPhase.installing;
     final foldedKeyLeft = DesktopSidebar.iconCentre - DesktopSidebar.edge - DesktopKey.defaultSize / 2;

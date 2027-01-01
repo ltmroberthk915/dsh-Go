@@ -488,6 +488,7 @@ class _ChatListState extends ConsumerState<ChatList>
       _historyBefore = null;
       _prefetchedHead = null;
     }
+    if (previous?.syncing == true && !s.syncing) _restoreLayout();
     if (s.loading || !foldTurns || _restoringSnapshot) {
       _settling.clear();
     } else if (_pinned && previous != null && !previous.loading && !identical(previous.turns, s.turns)) {
@@ -752,15 +753,12 @@ class _ChatListState extends ConsumerState<ChatList>
     void Function(VoidCallback) afterFrame,
   ) {
     for (final row in rows) {
-      if (row is TurnProcessRow &&
-          row.cut != null &&
-          settling.contains('tp${row.trace.startSeq}') &&
-          settling.add(row.key)) {
-        final key = row.key;
-        afterFrame(() => settling.remove(key));
+      if (row is TurnProcessRow && row.cut != null && settling.contains('tp${row.trace.startSeq}')) {
+        settling.add(row.key);
       }
     }
     settling.removeWhere((key) => !index.containsKey(key));
+    if (settling.isNotEmpty) afterFrame(settling.clear);
   }
 
   /// 统计本次派生在底端（`_split` 之后）真正新增的消息行数，用于非贴底未读计数。
@@ -875,6 +873,9 @@ class _ChatListState extends ConsumerState<ChatList>
       };
       if (animate) fresh[row.key] = order++;
     }
+    // An offscreen row that wasn't laid out on arrival is history when the
+    // reader scrolls to it. Growing it from zero then would move the viewport.
+    if (order > 0) WidgetsBinding.instance.addPostFrameCallback((_) => fresh.clear());
   }
 
   bool _ownsVersionOpen(ChatReveal reveal) =>

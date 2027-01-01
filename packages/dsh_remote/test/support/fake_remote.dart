@@ -423,7 +423,7 @@ class FakeRemoteServer {
       final target = devices[presenceMatch.group(1)];
       if (target == null) return error(404, 'DEVICE_NOT_FOUND');
       if (target.role == source.role) return error(403, 'MEMBERSHIP_REQUIRED');
-      if (presenceError != null) return error(503, presenceError!);
+      if (presenceError != null) return error(presenceErrorStatus, presenceError!);
       final d = _descriptor(target);
       return json(200, {'deviceId': d['deviceId'], 'online': d['online'], 'lastSeenAt': d['lastSeenAt']});
     }
@@ -433,6 +433,7 @@ class FakeRemoteServer {
       if (target == null) return error(404, 'DEVICE_NOT_FOUND');
       if (target.role == source.role) return error(403, 'MEMBERSHIP_REQUIRED');
       final result = _descriptor(target);
+      if (staleHostOffline && target.role == 'host') result['online'] = false;
       if (separatePresence) result.remove('online');
       return json(200, result);
     }
@@ -442,7 +443,9 @@ class FakeRemoteServer {
   // --- Control gateway (relay only) ----------------------------------------
 
   bool separatePresence = false;
+  bool staleHostOffline = false;
   String? presenceError;
+  int presenceErrorStatus = 503;
   int presenceRequests = 0;
 
   final List<String> protocolErrors = [];

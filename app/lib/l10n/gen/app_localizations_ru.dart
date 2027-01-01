@@ -2960,6 +2960,16 @@ class L10nRu extends L10n {
   String get channelModelOutputType => 'Тип вывода';
 
   @override
+  String get agentCancelUnknown => 'Хост не подтвердил остановку. Проверьте, продолжается ли ответ.';
+
+  @override
+  String get agentCancelReadOnly =>
+      'Здесь доступен только просмотр. Остановите задачу на устройстве, где она была запущена.';
+
+  @override
+  String get agentCancelFailed => 'Хост не смог остановить ответ.';
+
+  @override
   String get agentSendSteer => 'Направление';
 
   @override

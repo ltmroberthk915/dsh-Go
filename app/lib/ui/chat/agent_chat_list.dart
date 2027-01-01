@@ -9,6 +9,7 @@ import '../../state/agent_backend_state.dart';
 import '../../state/agent_workspace.dart';
 import '../../state/attachments.dart' show splitUploadedFiles;
 import '../../state/chat_state.dart' show CommandNotice, PendingPrompt, SendMode;
+import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
 import '../common/bleed.dart';
 import '../features/feature_format.dart' show formatWhen;
@@ -47,6 +48,7 @@ class AgentChatList extends ConsumerStatefulWidget {
     required this.items,
     required this.turns,
     required this.running,
+    this.syncing = false,
     this.transcript,
     this.approvals = const [],
     this.questions = const [],
@@ -77,6 +79,7 @@ class AgentChatList extends ConsumerStatefulWidget {
   final List<ChatItem> items;
   final List<TurnTrace> turns;
   final bool running;
+  final bool syncing;
 
   /// Compactions, command output and images come from here.
   final AgentTranscript? transcript;
@@ -316,6 +319,7 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
     return ChatRowList(
       rows: rows,
       buildRow: _row,
+      syncing: widget.syncing,
       turns: widget.turns,
       waiting: widget.readOnly ? 0 : widget.approvals.length + widget.questions.length,
       onLoadEarlier: widget.onLoadEarlier,
@@ -331,7 +335,8 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
   Widget? _sentAttachments(String key, List<String> files) {
     final images = widget.transcript?.imagesOf(key) ?? const [];
     if (images.isEmpty && files.isEmpty) return null;
-    final session = ref.read(agentChatProvider).session?.key ?? '';
+    final host = ref.read(activeHostProvider);
+    final session = ref.read(agentChatProvider).conversationKey ?? '';
     return SentAttachments.held(
       files: [for (final path in files) FileAttachment(name: path.split(RegExp(r'[\\/]')).last)],
       onOpenFile: switch (widget.workspace) {
@@ -341,11 +346,11 @@ class _AgentChatListState extends ConsumerState<AgentChatList> {
       <HeldPicture>[
         for (final image in images)
           (
-            tag: 'agent-img-$session-${image.id}',
+            tag: 'agent-img-${host.hashCode}-$session-${image.id}',
             name: image.name,
             width: image.width,
             height: image.height,
-            provider: agentImageProvider((session, image.id)),
+            provider: agentImageProvider((host, session, image.id)),
           ),
       ],
     );

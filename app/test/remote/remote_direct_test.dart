@@ -32,15 +32,17 @@ void main() {
       resolveNetworkRoute: () async => route,
     );
     addTearDown(backend.close);
-    final routes = backend.account.preferredTransports!;
-    expect(await routes(), [RemoteTransportMode.relay]);
+    final routes = backend.account.preferredRoute!;
+    expect((await routes()).cellular, isTrue);
+    expect((await routes()).modes, [RemoteTransportMode.relay]);
     route = RemoteNetworkRoute.local;
-    expect(await routes(), RemoteTransportMode.values);
+    expect((await routes()).cellular, isFalse);
+    expect((await routes()).modes, RemoteTransportMode.values);
     route = RemoteNetworkRoute.unknown;
-    expect(await routes(), RemoteTransportMode.values);
+    expect((await routes()).modes, RemoteTransportMode.values);
     route = RemoteNetworkRoute.remote;
     await reopened.read(remoteTransportProvider.notifier).set(cellularRelay: false);
-    expect(await routes(), transportsForRemoteRoute(route));
+    expect((await routes()).modes, transportsForRemoteRoute(route));
   });
 
   test('#2013 a Wi-Fi mode survives the cellular override, app restart and a missing network hint', () async {
@@ -58,21 +60,21 @@ void main() {
       resolveNetworkRoute: () => probe(),
     );
     addTearDown(backend.close);
-    final routes = backend.account.preferredTransports!;
+    final routes = backend.account.preferredRoute!;
     const direct = [RemoteTransportMode.lan, RemoteTransportMode.p2p, RemoteTransportMode.relay];
-    expect(await routes(), [RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.relay]);
     probe = () async => RemoteNetworkRoute.local;
-    expect(await routes(), direct);
+    expect((await routes()).modes, direct);
     probe = () async => throw StateError('no platform network plugin');
-    expect(await routes(), direct);
+    expect((await routes()).modes, direct);
     probe = () => Completer<RemoteNetworkRoute>().future;
-    expect(await routes(), direct);
+    expect((await routes()).modes, direct);
     probe = () async => RemoteNetworkRoute.remote;
     final settings = reopened.read(remoteTransportProvider.notifier);
     await settings.set(mode: RemoteTransportPreference.turnFirst);
-    expect(await routes(), [RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.relay]);
     await settings.set(cellularRelay: false);
-    expect(await routes(), [RemoteTransportMode.turn, RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.turn, RemoteTransportMode.relay]);
   });
 
   test('the chosen policy persists and affects the next tunnel on the same backend', () async {
@@ -80,23 +82,23 @@ void main() {
     final c = ProviderContainer(overrides: [secretStoreProvider.overrideWithValue(MemorySecretStore())]);
     addTearDown(c.dispose);
     final backend = c.read(relayBackendProvider) as DshRemoteRelayBackend;
-    final routes = backend.account.preferredTransports!;
+    final routes = backend.account.preferredRoute!;
     expect(await c.read(remoteTransportProvider.future), automaticRemoteTransport);
     final settings = c.read(remoteTransportProvider.notifier);
     await settings.set(mode: RemoteTransportPreference.skipTurn);
-    expect(await routes(), [RemoteTransportMode.lan, RemoteTransportMode.p2p, RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.lan, RemoteTransportMode.p2p, RemoteTransportMode.relay]);
     final reopened = ProviderContainer();
     addTearDown(reopened.dispose);
     expect((await reopened.read(remoteTransportProvider.future)).mode, RemoteTransportPreference.skipTurn);
     await settings.set(mode: RemoteTransportPreference.turnFirst);
-    expect(await routes(), [RemoteTransportMode.turn, RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.turn, RemoteTransportMode.relay]);
     await settings.set(mode: RemoteTransportPreference.relayOnly);
-    expect(await routes(), [RemoteTransportMode.relay]);
+    expect((await routes()).modes, [RemoteTransportMode.relay]);
     expect(c.read(relayBackendProvider), same(backend));
     final restored = ProviderContainer(overrides: [secretStoreProvider.overrideWithValue(MemorySecretStore())]);
     addTearDown(restored.dispose);
     final fresh = restored.read(relayBackendProvider) as DshRemoteRelayBackend;
-    expect(await fresh.account.preferredTransports!(), [RemoteTransportMode.relay]);
+    expect((await fresh.account.preferredRoute!()).modes, [RemoteTransportMode.relay]);
   });
 
   for (final legacy in <bool?>[null, false, true]) {

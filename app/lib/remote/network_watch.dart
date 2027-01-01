@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/widgets.dart';
 
 /// On Linux the NetworkManager plugin starts a D-Bus signal listener before
@@ -29,11 +30,12 @@ Future<List<ConnectivityResult>> currentConnectivity({Connectivity? monitor}) {
 /// Android may have frozen sockets for a while.
 ///
 /// Emits nothing for the initial connectivity state.
-Stream<void> networkKicks({Connectivity? monitor}) {
+Stream<void> networkKicks({Connectivity? monitor, Stream<List<ConnectivityResult>>? changes}) {
   late final StreamController<void> controller;
   StreamSubscription<List<ConnectivityResult>>? connectivity;
   AppLifecycleListener? lifecycle;
-  List<ConnectivityResult>? last;
+  Set<ConnectivityResult>? last;
+  Timer? settling;
 
   controller = StreamController<void>.broadcast(
     onListen: () {
@@ -41,23 +43,31 @@ Stream<void> networkKicks({Connectivity? monitor}) {
       // sending a stream error. Keep foreground retries available either way.
       runZonedGuarded(
         () {
-          connectivity = (monitor ?? Connectivity()).onConnectivityChanged.listen((results) {
+          connectivity = (changes ?? (monitor ?? Connectivity()).onConnectivityChanged).listen((results) {
             final previous = last;
-            last = results;
-            if (previous == null) return;
-            // Coming back online, or switching networks: either way sockets that
-            // were bound to the old interface are dead.
-            if (!results.contains(ConnectivityResult.none)) controller.add(null);
+            final next = last = results.toSet();
+            if (previous == null || setEquals(previous, next)) return;
+            settling?.cancel();
+            if (next.isEmpty || next.contains(ConnectivityResult.none)) return;
+            // A switch can announce multiple overlapping interfaces before
+            // Android settles on the new default route.
+            settling = Timer(const Duration(milliseconds: 300), () => controller.add(null));
           }, onError: (_) {});
         },
         (error, stack) {
           if (error is! Exception) Error.throwWithStackTrace(error, stack);
         },
       );
-      lifecycle = AppLifecycleListener(onResume: () => controller.add(null));
+      lifecycle = AppLifecycleListener(
+        onResume: () {
+          settling?.cancel();
+          controller.add(null);
+        },
+      );
     },
     onCancel: () {
       unawaited(connectivity?.cancel());
+      settling?.cancel();
       lifecycle?.dispose();
       connectivity = null;
       lifecycle = null;

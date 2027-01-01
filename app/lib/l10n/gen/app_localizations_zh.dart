@@ -2769,6 +2769,15 @@ class L10nZh extends L10n {
   String get channelModelOutputType => '输出类型';
 
   @override
+  String get agentCancelUnknown => '主机没有确认停止。请先查看对话是否还在生成。';
+
+  @override
+  String get agentCancelReadOnly => '这轮对话目前只能查看。请在发起任务的设备上停止。';
+
+  @override
+  String get agentCancelFailed => '主机未能停止这轮对话。';
+
+  @override
   String get agentSendSteer => '插话中';
 
   @override

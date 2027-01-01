@@ -4,6 +4,7 @@ import 'dart:io' show IOException;
 import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteDshClient;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,6 +18,7 @@ import 'agent_settings_state.dart';
 import 'agent_transcript_cache.dart';
 import 'attachments.dart' show DraftAttachment, withUploadedFiles;
 import 'chat_state.dart' show PendingPrompt, SendMode;
+import 'codex_workspaces.dart';
 import 'connection_state.dart';
 import 'draft_store.dart' show chatDraftOwnerProvider;
 import 'hosts_state.dart';
@@ -167,8 +169,8 @@ class AgentBackendChoiceController extends Notifier<String?> {
     final key = keyFor(host);
     final startupKey = StartupAgentController.keyFor(host);
     _key = key;
-    final applyStartup = _appliedStartupKeys.add(startupKey);
     if (_preloadedHosts.contains(host)) {
+      final applyStartup = _appliedStartupKeys.add(startupKey);
       final lastUsed = _initialChoices[key];
       final startup = applyStartup ? _initialStartups[startupKey] : null;
       final resolved = applyStartup ? resolveInitialChoice(startup: startup, lastUsed: lastUsed) : lastUsed;
@@ -177,7 +179,7 @@ class AgentBackendChoiceController extends Notifier<String?> {
       }
       return resolved;
     }
-    unawaited(_load(key, startupKey, applyStartup, ++_seq));
+    unawaited(_load(key, startupKey, ++_seq));
     return null;
   }
 
@@ -189,16 +191,19 @@ class AgentBackendChoiceController extends Notifier<String?> {
     }
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (prefs.getString(key) == backendId) return;
       backendId == null ? await prefs.remove(key) : await prefs.setString(key, backendId);
     } catch (_) {}
   }
 
-  Future<void> _load(String key, String startupKey, bool applyStartup, int seq) async {
+  Future<void> _load(String key, String startupKey, int seq) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       if (!ref.mounted || _key != key || _seq != seq) return;
       final lastUsed = prefs.getString(key);
       final cleanLast = (lastUsed == null || lastUsed.isEmpty) ? null : lastUsed;
+      // Leaving before the read completes must not consume this host's startup choice.
+      final applyStartup = _appliedStartupKeys.add(startupKey);
       final rawStartup = applyStartup ? prefs.getString(startupKey) : null;
       final cleanStartup = (rawStartup == null || rawStartup.isEmpty) ? null : rawStartup;
       final resolved = applyStartup ? resolveInitialChoice(startup: cleanStartup, lastUsed: cleanLast) : cleanLast;
@@ -225,6 +230,7 @@ class AgentBackendChoiceController extends Notifier<String?> {
     _beforeVisit = null;
     ++_seq;
     final key = _key;
+    _appliedStartupKeys.add(StartupAgentController.keyFor(ref.read(activeHostProvider)));
     state = backendId;
     await _persistLastUsed(key, backendId);
   }
@@ -305,6 +311,7 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
   final choice = ref.watch(agentEngineChoiceProvider);
   final connection = ref.watch(agentBackendsConnectionProvider);
   if (choice != null) {
+    final connection = ref.watch(agentBackendsConnectionProvider);
     if (connection == null) return choice;
     return connection.client.canReachAgentBackends ? choice : null;
   }
@@ -321,6 +328,13 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
     if (installed != null) return installed.id;
   }
   return ref.watch(knownAgentsProvider).firstOrNull?.id;
+});
+
+final agentWorkspaceCwdProvider = Provider<String?>((ref) {
+  if (ref.watch(activeAgentBackendProvider) == 'codex') {
+    return ref.watch(codexWorkspaceProvider).asData?.value.firstOrNull;
+  }
+  return ref.watch(selectedWorkspaceProvider)?.path;
 });
 
 /// A saved SSH ID can point at a different machine after editing. Do not
@@ -370,8 +384,8 @@ final agentChatCwdProvider = Provider<String?>(
 /// The folder a new agent session starts in: the drawer's workspace, else the
 /// Host's default (null: the Host's home).
 final agentNewChatCwdProvider = Provider<String?>((ref) {
-  final workspace = ref.watch(selectedWorkspaceProvider);
-  if (workspace != null) return workspace.path;
+  final cwd = ref.watch(agentWorkspaceCwdProvider);
+  if (cwd != null) return cwd;
   // On this computer the connection has no working directory; avoid triggering
   // ComputerLink.open() (and dsh web boot) from an external agent's empty state.
   if (ref.watch(activeHostProvider).isThisComputer) return null;
@@ -404,6 +418,7 @@ class AgentChatView {
     this.loading = false,
     this.stopping = false,
     this.connected = true,
+    this._subscribed = true,
     this.error,
     this.retryable = false,
     this.conversation = 0,
@@ -472,6 +487,11 @@ class AgentChatView {
 
   bool get started => session != null;
 
+  // An idle chat can retain its transcript and a connected transport while
+  // its watch is parked. Refresh dependent resources only after reattachment.
+  final bool _subscribed;
+  bool get attached => _subscribed && session != null && connected && !opening;
+
   /// A conversation with no process on the Host: what the phone kept of it
   /// is on screen, and its agent starts again with the next message. Looking
   /// at a conversation never starts one.
@@ -509,6 +529,7 @@ class AgentChatView {
     loading: loading,
     stopping: stopping,
     connected: connected,
+    subscribed: _subscribed,
     error: error,
     retryable: retryable,
     conversation: conversation,
@@ -587,17 +608,24 @@ class AgentChatController extends Notifier<AgentChatView> {
   static const _streamBatchWindow = Duration(milliseconds: 32);
 
   AgentChannel? _channel;
+  final _queueActions = <(int, String)>{};
   StreamSubscription<AgentChannelPush>? _pushes;
   PendingPrompt? _pending;
   // Preparing a session or uploading files is still safe to return to the composer.
   String? _submittedId;
+  String? _awaitingEcho;
   String? _petRequestId;
   // A lost receipt frees the composer, but a replay can still confirm the input.
   String? _unconfirmedId;
   AgentLiveSession? _loginSession;
   bool get _awaitingRecord => _submittedId != null && _submittedId == _pending?.requestId;
   Timer? _retryTimer;
+  Timer? _watchRetry;
+  int? _unavailableGeneration;
+  int? _watchAfterReceipt;
+  bool _remoteCodex = false;
   Timer? _flushTimer;
+  bool _flushOnResume = false;
   var _revision = 0;
   var _commandsRevision = 0;
   AgentLiveSession? _readingModels;
@@ -605,6 +633,7 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// The running turn as last seen: what 停止 names.
   AgentTurnTarget? _turn;
+  int _turnRevision = 0;
   late HostRef _host;
   late String _hostKey;
   late String _backend;
@@ -633,11 +662,12 @@ class AgentChatController extends Notifier<AgentChatView> {
   var _effortPick = 0;
   var _sleepPreview = 0;
   var _conversation = 0;
-  var _reattaching = false;
-  Future<bool>? _attaching;
+  ({int generation, Future<bool> result})? _attaching;
 
   /// Detached while the app is away ([_park]); attached again on the way back.
   var _parked = false;
+  Timer? _parkTimer;
+  bool _parkWhenIdle = false;
 
   /// What 重试 does.
   Future<void> Function()? _again;
@@ -661,6 +691,12 @@ class AgentChatController extends Notifier<AgentChatView> {
     _host = host;
     _hostKey = owner;
     _backend = backend ?? '';
+    // A paired computer keeps its identity when UnifiedComputerLink falls
+    // back to the same remote tunnel used by a relay host (including P2P).
+    _remoteCodex =
+        _backend == 'codex' &&
+        (_host.kind == HostKind.relay ||
+            (_host.kind == HostKind.computer && !_host.isThisComputer && client?.isRemote == true));
     _cache = ref.read(agentTranscriptCacheProvider);
     // The notifier outlives a rebuild: nothing of the last engine or Host stays.
     final generation = ++_generation;
@@ -676,9 +712,11 @@ class AgentChatController extends Notifier<AgentChatView> {
     final channel = client.openAgentChannel();
     _channel = channel;
     _pushes = channel.pushes.listen(_onPush);
-    final lifecycle = AppLifecycleListener(onResume: () => unawaited(_reattach()), onPause: _park);
+    final lifecycle = AppLifecycleListener(onResume: _foreground, onPause: _background, onDetach: _detachView);
     ref.onDispose(() {
       lifecycle.dispose();
+      _cancelPark();
+      _clearWatchRetry();
       _retryTimer?.cancel();
       _cancelFlush();
       _save();
@@ -700,6 +738,9 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// Nothing of a conversation in hand.
   void _blank() {
     _finishIdleWait();
+    _clearWatchRetry();
+    _cancelPark();
+    _parked = false;
     _cancelFlush();
     _transcript.reset(const []);
     _events = [];
@@ -710,6 +751,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     _touched = false;
     _pending = null;
     _submittedId = null;
+    _awaitingEcho = null;
     _petRequestId = null;
     _unconfirmedId = null;
     _loginSession = null;
@@ -897,14 +939,25 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// Settles [saved] on screen: attached where it runs on the Host; where it
   /// does not, asleep with what the phone kept of it, or resumed as [wake]
   /// says. False when that failed: the screen says why, unless another
-  /// conversation has taken it meanwhile. [quiet] suppresses the notice for
-  /// a conversation confirmed gone from the Host and absent from the cache.
-  Future<bool> _open(AgentConversation saved, int generation, {required _Wake wake, bool quiet = false}) async {
+  /// conversation has taken it meanwhile. [quiet]: with nothing to show (not
+  /// running and nothing kept, or gone from the Host) it is a new chat
+  /// without a word.
+  Future<bool> _open(
+    AgentConversation saved,
+    int generation, {
+    required _Wake wake,
+    bool quiet = false,
+    int? watchAttempt,
+  }) async {
     final channel = _channel;
     if (channel == null) return false;
+    _clearWatchRetry();
+    var attaching = true;
+    // What the disk kept of it says whether its history has to be fetched.
     final filling = _fill(generation);
     try {
       var attachment = await _attach(channel, saved);
+      attaching = false;
       if (attachment == null) {
         await filling;
         if (!ref.mounted || !identical(channel, _channel) || generation != _generation) return false;
@@ -939,9 +992,60 @@ class AgentChatController extends Notifier<AgentChatView> {
       return await _guard(() => _adoptSaved(opened));
     } catch (error) {
       if (!ref.mounted || !identical(channel, _channel) || generation != _generation) return false;
+      // A carrier deadline during the watch is safe to retry. Never repeat
+      // a preview, session creation or submit after an uncertain receipt.
+      if (attaching && error is DshRemoteException && error.code == 'RPC_TIMEOUT') {
+        _rest();
+        state = _view(session: null, saved: saved, connected: false, error: appL10n.agentOpenTimeout);
+        if (_attaching?.generation != _generation) _retry(const Duration(seconds: 2));
+        return false;
+      }
+      if (attaching &&
+          wake != _Wake.always &&
+          _remoteCodex &&
+          state.sessionId == saved.sessionId &&
+          error is DshRemoteException &&
+          error.code == 'internal' &&
+          error.message == 'unavailable') {
+        // A cold Host can accept the transport before Codex is ready. Only
+        // repeat the read-only watch, never preview/resume, mode or submit.
+        _openFailed(saved, error, wake: _Wake.never, quiet: quiet);
+        _unavailableGeneration = generation;
+        final attempt = watchAttempt ?? 0;
+        if (attempt < 3 && !_away) {
+          _watchRetry = Timer(Duration(milliseconds: 500 << attempt), () => _retryWatch(generation, attempt + 1));
+        }
+        return false;
+      }
       _openFailed(saved, error, wake: wake, quiet: quiet);
       return false;
     }
+  }
+
+  bool get _away => switch (WidgetsBinding.instance.lifecycleState) {
+    AppLifecycleState.paused || AppLifecycleState.hidden || AppLifecycleState.detached => true,
+    _ => false,
+  };
+
+  void _clearWatchRetry() {
+    _watchRetry?.cancel();
+    _watchRetry = null;
+    _unavailableGeneration = null;
+    _watchAfterReceipt = null;
+  }
+
+  void _retryWatch(int generation, int attempt) {
+    if (!ref.mounted || generation != _generation || _unavailableGeneration != generation || _away) return;
+    final saved = state.saved;
+    if (saved == null || state.session != null || state.opening) return;
+    // Only a fresh snapshot can settle an accepted input whose echo was
+    // lost. Leave a session creation, upload or submit in flight alone.
+    if (_pending != null && _pending!.requestId != _awaitingEcho) {
+      _watchAfterReceipt = attempt;
+      return;
+    }
+    state = _view(opening: true, loading: true);
+    unawaited(_open(saved, generation, wake: _Wake.never, watchAttempt: attempt));
   }
 
   /// [saved] does not run on the Host: it stays on screen as the phone has it.
@@ -973,7 +1077,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     switch (_problemOf(_backend, error)) {
       case _Problem.offline:
         state = _view(session: null, saved: saved, connected: false);
-        if (!_reattaching) _retry(const Duration(seconds: 2));
+        if (_attaching?.generation != _generation) _retry(const Duration(seconds: 2));
       case _Problem.timeout:
         // A slow history fetch can time out on a healthy link. Let the user
         // retry it explicitly rather than repeatedly starting another fetch.
@@ -1004,25 +1108,82 @@ class AgentChatController extends Notifier<AgentChatView> {
     await again();
   }
 
-  /// The app goes to the background: what is on screen is kept (it may not
-  /// come back), and a conversation nothing is happening in lets go of its
-  /// session, so the Host sees it idle and may close it. A running turn, or
-  /// one waiting for an answer, stays attached: its events keep coming.
-  void _park() {
+  void _background() {
     if (!ref.mounted) return;
+    if (_flushTimer != null) {
+      _cancelFlush();
+      _flushOnResume = true;
+    }
+    _watchRetry?.cancel();
     _save();
     unawaited(_cache.flush());
+    // Keep an existing remote Codex subscription across short app switches.
+    // A full attach would request the whole history on the way back.
+    if (_remoteCodex) {
+      _parkTimer ??= Timer(const Duration(minutes: 5), () {
+        _parkWhenIdle = true;
+        _park();
+      });
+    } else {
+      _park();
+    }
+  }
+
+  void _cancelPark() {
+    _parkTimer?.cancel();
+    _parkTimer = null;
+    _parkWhenIdle = false;
+  }
+
+  void _detachView() {
+    // Removing the task can leave Flutter alive without an Activity.
+    if (!_remoteCodex || !ref.mounted) return;
+    _cancelPark();
+    _parkWhenIdle = true;
+    _park();
+  }
+
+  void _foreground() {
+    _cancelPark();
+    // A watch started before detaching can still be in flight. Its failure
+    // must be allowed to retry even when _reattach reuses that same future.
+    if (!state.connected) _parked = false;
+    if (_flushOnResume) state = _view(stopping: state.stopping && _transcript.running);
+    // The transport stayed connected after the refusal. A normal _reattach
+    // would short-circuit, leaving the saved conversation asleep forever.
+    if (_unavailableGeneration == _generation) {
+      _retryWatch(_generation, 0);
+      return;
+    }
+    unawaited(_reattach());
+  }
+
+  void _park() {
+    if (!ref.mounted || _parked) return;
     final session = state.session;
     final channel = _channel;
-    if (session == null || channel == null || _parked || !state.connected) return;
+    if (channel == null || (state.connected ? session == null : !_parkWhenIdle)) return;
     if (_transcript.running || _pending != null || state.approvals.isNotEmpty || state.questions.isNotEmpty) return;
     _parked = true;
     _retryTimer?.cancel();
-    unawaited(channel.detach(session.key).catchError((_) {}));
+    if (session != null && state.connected) {
+      state = _view(
+        subscribed: false,
+        opening: state.opening,
+        waking: state.waking,
+        loading: state.loading,
+        stopping: state.stopping,
+        error: state.error,
+        retryable: state.retryable,
+      );
+      unawaited(channel.detach(session.key).catchError((_) {}));
+    }
   }
 
   void _adopt(AgentAttachment attachment) {
+    _clearWatchRetry();
     final session = attachment.session;
+    _turnRevision++;
     _turn = session.turn;
     final replacedWindow = !identical(_history, attachment.history);
     _history = attachment.history;
@@ -1057,6 +1218,7 @@ class AgentChatController extends Notifier<AgentChatView> {
       saved: null,
       capabilities: attachment.capabilities,
       connected: true,
+      subscribed: true,
       error: restarted && _awaitingRecord ? _releasePending() : null,
     );
     unawaited(_remember(_conversationOf(session)));
@@ -1113,11 +1275,11 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// Whether [a] and [b] are one log: as long, and alike at both ends.
   static bool _sameLog(List<AgentEvent> a, List<AgentEvent> b) {
-    if (a.length != b.length || a.isEmpty) return false;
-    for (var i = a.length - 1; i >= 0 && i >= a.length - 16; i--) {
-      if (jsonEncode(a[i]) != jsonEncode(b[i])) return false;
+    if (a.length != b.length) return false;
+    for (var i = a.length - 1; i >= 0; i--) {
+      if (!identical(a[i], b[i]) && !jsonEquals(a[i], b[i])) return false;
     }
-    return jsonEncode(a.first) == jsonEncode(b.first);
+    return true;
   }
 
   /// Hands the conversation's log to the cache, without the deltas its
@@ -1240,6 +1402,8 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// Opens a new session, set up as the agent's settings choose for new chats.
   Future<void> _create(AgentChannel channel, int generation) async {
+    if (_backend == 'codex') await ref.read(codexWorkspaceProvider.future);
+    if (!ref.mounted || generation != _generation) throw const _Superseded();
     final defaults = await ref.read(agentHostDefaultsProvider((host: _host, backend: _backend)).notifier).forNewChat();
     if (!ref.mounted || !identical(channel, _channel) || generation != _generation) throw const _Superseded();
     final attachment = await channel.create(_backend, cwd: _cwd(), lang: _lang, mode: defaults.mode);
@@ -1280,17 +1444,29 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _retry(Duration delay) {
     _retryTimer?.cancel();
+    final generation = _generation;
     _retryTimer = Timer(delay, () async {
       // Away: the way back attaches.
-      if (!ref.mounted || state.connected || _parked) return;
-      if (!await _reattach() && ref.mounted) _retry(delay < const Duration(seconds: 30) ? delay * 2 : delay);
+      if (!ref.mounted || generation != _generation || state.connected || _parked) return;
+      if (!await _reattach() && ref.mounted && generation == _generation && !_parked) {
+        _retry(delay < const Duration(seconds: 30) ? delay * 2 : delay);
+      }
     });
   }
 
   /// Whether the conversation is attached again where it runs (or there is
   /// none to attach): after the socket dropped, or the app was away. It is
   /// not woken for this: where it no longer runs, it sleeps.
-  Future<bool> _reattach() => _attaching ??= _attachAgain().whenComplete(() => _attaching = null);
+  Future<bool> _reattach() {
+    final active = _attaching;
+    final generation = _generation;
+    if (active != null && active.generation == generation) return active.result;
+    final result = _attachAgain().whenComplete(() {
+      if (_attaching?.generation == generation) _attaching = null;
+    });
+    _attaching = (generation: generation, result: result);
+    return result;
+  }
 
   Future<bool> _attachAgain() async {
     if ((state.connected && !_parked) || _channel == null) return true;
@@ -1302,13 +1478,9 @@ class AgentChatController extends Notifier<AgentChatView> {
       state = _view(opening: state.opening, connected: true);
       return true;
     }
-    _reattaching = true;
-    try {
-      if (await _open(shown, _generation, wake: _Wake.never)) return true;
-    } finally {
-      _reattaching = false;
-    }
-    if (!ref.mounted) return true;
+    final generation = _generation;
+    if (await _open(shown, generation, wake: _Wake.never)) return true;
+    if (!ref.mounted || generation != _generation) return false;
     // An answer from the Host, even a refusal, is not a lost connection; a
     // lost one is tried again, whoever asked.
     if (!state.connected && !(_retryTimer?.isActive ?? false)) _retry(const Duration(seconds: 2));
@@ -1318,9 +1490,16 @@ class AgentChatController extends Notifier<AgentChatView> {
   void _cancelFlush() {
     _flushTimer?.cancel();
     _flushTimer = null;
+    _flushOnResume = false;
   }
 
   void _scheduleFlush() {
+    // Continue reducing and saving the stream. Structural events (including
+    // approvals and completion) publish a full view and clear this flag.
+    if (_away) {
+      _flushOnResume = true;
+      return;
+    }
     _flushTimer ??= Timer(_streamBatchWindow, () {
       _flushTimer = null;
       if (ref.mounted) state = _view(stopping: state.stopping && _transcript.running);
@@ -1343,16 +1522,23 @@ class AgentChatController extends Notifier<AgentChatView> {
         final wasRunning = _transcript.running;
         final current = _turn;
         final reported = turn ?? endedTurn;
-        // Tokens increase within a Host instance. A later end can cover
+        // Nonnegative tokens increase within a Host instance. An observer’s
+        // negative token is opaque and follows the feed sequence. A later end can cover
         // whole turns missed on the link, but an older report cannot.
         if (current != null && reported != null) {
-          if (reported.instanceId == current.instanceId ? reported.turnToken < current.turnToken : !reset) return;
+          if (reported.instanceId != current.instanceId) {
+            if (!reset) return;
+          } else if (current.turnToken >= 0 && reported.turnToken >= 0 && reported.turnToken < current.turnToken) {
+            return;
+          }
         }
         final idle = endedTurn != null;
         if (turn != null ||
+            current != null && current.turnToken < 0 ||
             idle ||
             reset ||
             events.any((e) => e['type'] == 'turn.start' && e['parentCallId'] == null)) {
+          if (reset || _turn != turn) _turnRevision++;
           _turn = turn;
         }
         if (reset || events.any((e) => e['type'] == 'session.reset' && e['parentCallId'] == null)) {
@@ -1379,7 +1565,10 @@ class AgentChatController extends Notifier<AgentChatView> {
           _toasts.add(toast.text);
         }
         final commandsChanged = _transcript.commandsRevision != _commandsRevision;
-        final stopping = state.stopping && _transcript.running;
+        // A single push can end the cancelled turn and start another.
+        // Never carry the previous target's pending cancel into the new turn.
+        final stopping = state.stopping && _transcript.running && !reset && current == _turn;
+        if (state.stopping && !stopping) _finishIdleWait();
         // Coalesce bursty streaming deltas so fast output does not rebuild the
         // transcript on every socket frame; flush immediately for structural or
         // terminal events.
@@ -1400,7 +1589,17 @@ class AgentChatController extends Notifier<AgentChatView> {
         if (pureDelta) {
           _scheduleFlush();
         } else {
+          var caps = state.capabilities;
+          for (final event in events) {
+            if (event['parentCallId'] != null) continue;
+            // An observer can see a turn end and the next start in one
+            // batch without an interrupt target for either turn.
+            if (turn == null && (event['type'] == 'turn.end' || event['type'] == 'turn.start')) _turnRevision++;
+            // A null effort explicitly clears the previous override.
+            if (event['type'] == 'effort.changed') caps = caps.copyWith(effort: _transcript.effort);
+          }
           state = _view(
+            capabilities: caps,
             stopping: stopping,
             liveEnd: !reset && events.any((e) => e['type'] == 'turn.end' && e['parentCallId'] == null),
           );
@@ -1408,6 +1607,7 @@ class AgentChatController extends Notifier<AgentChatView> {
         if (!_transcript.running) {
           // A turn ended, or a fact arrived between turns (the title): kept.
           _save();
+          if (_parkWhenIdle) _park();
           unawaited(_remember(_conversationOf(state.session!)));
           _finishIdleWait();
         } else if (_events.length - _settledAt > 4096) {
@@ -1455,6 +1655,7 @@ class AgentChatController extends Notifier<AgentChatView> {
     Object? saved = _same,
     AgentSessionCapabilities? capabilities,
     bool? connected,
+    bool? subscribed,
     bool? opening,
     bool waking = false,
     bool? loading,
@@ -1483,6 +1684,7 @@ class AgentChatController extends Notifier<AgentChatView> {
       stopping: stopping ?? false,
       connected: connected ?? state.connected,
       error: error ?? (_unconfirmedId == null ? null : appL10n.agentSubmitUnsure),
+      subscribed: subscribed ?? state._subscribed,
       retryable: retryable && error != null,
       conversation: _conversation,
       hasEarlier: _history != null,
@@ -1503,11 +1705,8 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// Another client may have answered the card while this one was away.
   Future<bool> answerCard(String text, bool Function(AgentChatView) canAnswer) => _send(text, canAnswer: canAnswer);
 
-  Future<bool> askFromPet(
-    String text,
-    bool Function(AgentChatView) canSend, {
-    DraftAttachment? screenshot,
-  }) => _send(text, canAnswer: canSend, images: [?screenshot], fromPet: true);
+  Future<bool> askFromPet(String text, bool Function(AgentChatView) canSend, {DraftAttachment? screenshot}) =>
+      _send(text, canAnswer: canSend, images: [?screenshot], fromPet: true);
 
   Future<bool> _send(
     String text, {
@@ -1624,6 +1823,11 @@ class AgentChatController extends Notifier<AgentChatView> {
         // A queued message shows in the backend's own queue from here.
         _pending = null;
         state = _view();
+      } else if (_pending?.requestId == id) {
+        _awaitingEcho = id;
+      }
+      if (_watchAfterReceipt case final attempt?) {
+        _retryWatch(generation, attempt);
       }
       return true;
     } on _Superseded {
@@ -1731,9 +1935,34 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   Future<void> stop() async {
     final key = state.session?.key;
-    if (key == null) return;
+    if (key == null || state.stopping) return;
+    final turn = _turn;
+    if (_backend == 'codex' && state.session?.instanceId?.startsWith('codex/') == true && turn == null) {
+      state = _view(error: appL10n.agentCancelReadOnly);
+      _finishIdleWait();
+      return;
+    }
+    final revision = _turnRevision;
     state = _view(stopping: true);
-    await _guard(() => _channel!.cancel(key, turn: _turn));
+    try {
+      await _channel!.cancel(key, turn: turn);
+    } catch (error) {
+      if (!ref.mounted || revision != _turnRevision || state.session?.key != key || !state.stopping) return;
+      if (_notLive(error)) _ended();
+      state = _view(
+        error: switch (error) {
+          DshRemoteException(details: {'error': {'code': 'read-only'}}) => appL10n.agentCancelReadOnly,
+          DshRemoteException(code: 'agent-backends/cancel-result-unknown') => appL10n.agentCancelUnknown,
+          DshRemoteException(
+            code: 'agent-backends/cancel-failed',
+            message: 'The Host reported the cancellation as failed',
+          ) =>
+            appL10n.agentCancelFailed,
+          _ => _describe(error),
+        },
+      );
+      _finishIdleWait();
+    }
   }
 
   void _finishIdleWait() {
@@ -1746,13 +1975,19 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// ended (or after a few seconds, whatever the agent says).
   Future<bool> interruptAndSend(String text, {List<DraftAttachment> images = const []}) async {
     if (state.running) {
+      if (state.stopping || _idle != null) return false;
       final generation = _generation;
+      final revision = _turnRevision;
+      final observer = (_turn?.turnToken ?? 0) < 0;
       final ended = Completer<void>();
       _idle = ended;
       await stop();
+      if (!ref.mounted || generation != _generation || state.error != null) return false;
       await ended.future.timeout(const Duration(seconds: 8), onTimeout: () {});
       if (identical(_idle, ended)) _idle = null;
-      if (!ref.mounted || generation != _generation) return false;
+      if (!ref.mounted || generation != _generation || state.error != null) return false;
+      // A timeout does not confirm an observed desktop turn has stopped.
+      if (state.running && (observer || revision != _turnRevision)) return false;
     }
     return send(text, images: images);
   }
@@ -1844,10 +2079,18 @@ class AgentChatController extends Notifier<AgentChatView> {
   /// False when a newer pick or conversation has taken over.
   Future<bool> _switchModel(String key, String model) async {
     final generation = _generation;
+    final revision = _turnRevision;
     final pick = ++_modelPick;
     final effortPick = _effortPick;
     final (:switched, :controls) = await _channel!.switchModel(key, model);
-    if (!ref.mounted || generation != _generation || state.session?.key != key || pick != _modelPick) return false;
+    if (!ref.mounted ||
+        generation != _generation ||
+        state.session?.key != key ||
+        pick != _modelPick ||
+        revision != _turnRevision ||
+        !state.attached) {
+      return false;
+    }
     if (!switched) throw DshRemoteException('agent-backends/model-switch-failed', appL10n.stateChatModelSwitchFailed);
     _transcript.model = model;
     var caps = state.capabilities.copyWith(model: model, efforts: controls?.efforts);
@@ -1915,13 +2158,49 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   Future<void> _switchEffort(String key, String? effort) async {
     final generation = _generation;
+    final revision = _turnRevision;
     final pick = ++_effortPick;
     final modelPick = _modelPick;
     await _channel!.setEffort(key, effort);
     if (!ref.mounted || generation != _generation || state.session?.key != key) return;
-    if (pick != _effortPick || modelPick != _modelPick) return;
+    if (pick != _effortPick || modelPick != _modelPick || revision != _turnRevision || !state.attached) return;
     _transcript.effort = effort;
     state = _view(capabilities: state.capabilities.copyWith(effort: effort));
+  }
+
+  /// Only pending.changed can remove a queued row. A timeout is not a
+  /// reason to resubmit the message, wake a writer or repeat the operation.
+  Future<bool> queueAction(AgentQueued item, {required bool steer}) async {
+    final channel = _channel;
+    final key = state.session?.key;
+    if (!state.attached ||
+        state.stopping ||
+        channel == null ||
+        key == null ||
+        item.id.isEmpty ||
+        item.dropped ||
+        !_transcript.queued.contains(item) ||
+        !(steer ? item.canSteer : item.canDelete)) {
+      return false;
+    }
+    final target = (_generation, item.id);
+    if (!_queueActions.add(target)) return false;
+    try {
+      final receipt = await channel.queueAction(key, item.id, steer: steer);
+      if (!ref.mounted ||
+          _generation != target.$1 ||
+          !identical(_channel, channel) ||
+          !state.attached ||
+          state.session?.key != key) {
+        return false;
+      }
+      if (!receipt.accepted && receipt.reason != null) state = _view(error: receipt.reason, stopping: state.stopping);
+      return receipt.accepted;
+    } on Exception {
+      return false;
+    } finally {
+      _queueActions.remove(target);
+    }
   }
 
   Future<void> compact() => _control((key) => _channel!.compact(key));
@@ -2222,6 +2501,8 @@ final _saysSignIn = RegExp(
 _Problem _problemOf(String backend, Object error) {
   if (error is DshRemoteException) {
     switch (error.code.substring(error.code.indexOf('/') + 1)) {
+      case 'RPC_TIMEOUT':
+        return _Problem.timeout;
       case 'too-many-sessions':
         return _Problem.tooMany;
       case 'not-installed':

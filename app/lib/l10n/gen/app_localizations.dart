@@ -5173,6 +5173,24 @@ abstract class L10n {
   /// **'输出类型'**
   String get channelModelOutputType;
 
+  /// No description provided for @agentCancelUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'主机没有确认停止。请先查看对话是否还在生成。'**
+  String get agentCancelUnknown;
+
+  /// No description provided for @agentCancelReadOnly.
+  ///
+  /// In zh, this message translates to:
+  /// **'这轮对话目前只能查看。请在发起任务的设备上停止。'**
+  String get agentCancelReadOnly;
+
+  /// No description provided for @agentCancelFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'主机未能停止这轮对话。'**
+  String get agentCancelFailed;
+
   /// No description provided for @agentSendSteer.
   ///
   /// In zh, this message translates to:

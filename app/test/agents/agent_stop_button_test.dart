@@ -11,6 +11,7 @@ import 'dart:typed_data';
 import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/desktop/window.dart';
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/remote/link_status.dart' show HostLinkDiagnosticCode;
 import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/agent_settings_state.dart';
 import 'package:dsh_app/state/agent_transcript_cache.dart';
@@ -241,6 +242,19 @@ class _NoEngineSettings extends EngineSettingsController {
   Future<EngineSettings?> build() async => null;
 }
 
+class _RetainedRemote extends RemoteConnectionController {
+  _RetainedRemote(super.host, this.connection);
+
+  final HostConnection connection;
+  int retries = 0;
+
+  @override
+  Future<HostConnection?> build() async => connection;
+
+  @override
+  void retry() => retries++;
+}
+
 AgentTranscriptCache _memoryCache() => AgentTranscriptCache(root: () => Future.error('memory-only'));
 
 void main() {
@@ -449,14 +463,16 @@ void main() {
       final client = host.client();
       addTearDown(client.close);
       final id = 'inbox-$running';
-      final container = ProviderContainer(overrides: [
-        activeHostProvider.overrideWith(() => _FixedHost(HostRef.ssh(id))),
-        agentBackendChoiceProvider.overrideWith(() => _FixedChoice(host.backend)),
-        agentTranscriptCacheProvider.overrideWithValue(_memoryCache()),
-        activeConnectionProvider.overrideWithValue(AsyncData(
-          HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: id),
-        )),
-      ]);
+      final container = ProviderContainer(
+        overrides: [
+          activeHostProvider.overrideWith(() => _FixedHost(HostRef.ssh(id))),
+          agentBackendChoiceProvider.overrideWith(() => _FixedChoice(host.backend)),
+          agentTranscriptCacheProvider.overrideWithValue(_memoryCache()),
+          activeConnectionProvider.overrideWithValue(
+            AsyncData(HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: id)),
+          ),
+        ],
+      );
       addTearDown(container.dispose);
       final controller = container.read(agentChatProvider.notifier);
       const summary = AgentSessionSummary(id: 't-42', title: 'Task', cwd: '/work');
@@ -583,6 +599,64 @@ void main() {
     expect(container.read(agentChatProvider).running, isTrue);
   });
 
+  testWidgets('Codex shows a replaced host and retries only on tap while the client is retained', (tester) async {
+    usePhoneView(tester);
+    SharedPreferences.setMockInitialValues({});
+    const hostRef = HostRef.relay('pc-replaced');
+    const failure = HostLinkError(
+      HostLinkErrorKind.other,
+      '远程连接已被替换',
+      diagnosticCode: HostLinkDiagnosticCode.remoteConnectionReplaced,
+    );
+    final host = _FakeFeedHost();
+    final client = host.client();
+    final remote = _RetainedRemote(
+      hostRef,
+      HostConnection(client: client, isLocal: false, kind: hostRef.kind, hostId: hostRef.id),
+    );
+    final statuses = StreamController<HostLinkStatus>();
+    await tester.pumpWidget(
+      testApp(
+        overrides: [
+          activeHostProvider.overrideWith(() => _FixedHost(hostRef)),
+          hostNameProvider(hostRef).overrideWithValue('PC'),
+          hostLinkStatusProvider(hostRef).overrideWith((ref) => statuses.stream),
+          remoteConnectionProvider(hostRef).overrideWith(() => remote),
+          activeConnectionProvider.overrideWith((ref) => ref.watch(remoteConnectionProvider(hostRef))),
+          agentBackendChoiceProvider.overrideWith(() => _FixedChoice('codex')),
+          agentTranscriptCacheProvider.overrideWithValue(_memoryCache()),
+          localConnectionProvider.overrideWith(NoLocalEngine.new),
+          sessionsProvider.overrideWith(() => FakeSessions()),
+          engineSettingsProvider.overrideWith(_NoEngineSettings.new),
+          agentBackendsProvider.overrideWith((ref) async => null),
+          settingsProvider.overrideWith(() => TestSettings()),
+        ],
+        const AgentChatScreen(),
+      ),
+    );
+    statuses.add(const HostLinkStatus(HostLinkPhase.connected));
+    await pumpFrames(tester);
+    final scope = ProviderScope.containerOf(tester.element(find.byType(AgentChatScreen)), listen: false);
+    expect(scope.read(agentBackendsConnectionProvider)?.client, same(client));
+    expect(find.byTooltip('重新连接'), findsNothing);
+
+    statuses.add(const HostLinkStatus(HostLinkPhase.failed, error: failure));
+    await pumpFrames(tester);
+    await tester.pump(const Duration(seconds: 3));
+    expect(scope.read(agentBackendsConnectionProvider)?.client, same(client));
+    expect(find.text(failure.message), findsOneWidget);
+    expect(remote.retries, 0);
+    await tester.tap(find.byTooltip('重新连接'));
+    await pumpFrames(tester);
+    expect(remote.retries, 1);
+    expect(host.requests.where((request) => request['op'] == 'submit'), isEmpty);
+
+    await statuses.close();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+    await client.close();
+  });
+
   Future<void> withSleepingChat(
     WidgetTester tester,
     String hostId,
@@ -590,6 +664,7 @@ void main() {
     bool detail = false,
     void Function(_FakeFeedHost)? linked,
     String backend = 'claude',
+    String instanceId = 'inst-1',
     AgentActiveChannelSummary? activeChannel,
   }) async {
     usePhoneView(tester);
@@ -597,15 +672,16 @@ void main() {
     SharedPreferences.setMockInitialValues({
       'agent_session.ssh.$hostId.$backend': jsonEncode({'sessionId': 's-recover', 'cwd': '/work', 'title': 'Recover'}),
     });
-    final host = _FakeFeedHost(backend: backend, sessionId: 's-recover', supportsLinks: linked != null)
-      ..onAttach = (req, s) {
-        s.send({
-          'id': req['id'],
-          'ok': false,
-          'error': {'code': 'not-live', 'message': 'closed'},
-        });
-      }
-      ..legacyEvents.add({'type': 'session.title', 'title': 'Recovered log'});
+    final host =
+        _FakeFeedHost(backend: backend, instanceId: instanceId, sessionId: 's-recover', supportsLinks: linked != null)
+          ..onAttach = (req, s) {
+            s.send({
+              'id': req['id'],
+              'ok': false,
+              'error': {'code': 'not-live', 'message': 'closed'},
+            });
+          }
+          ..legacyEvents.add({'type': 'session.title', 'title': 'Recovered log'});
     linked?.call(host);
     final client = host.client();
     final cache = _memoryCache();
@@ -1404,7 +1480,9 @@ void main() {
     }, backend: 'acp:dsh');
   });
 
-  testWidgets('#4077 repeated model labels keep distinguishable slot IDs and select the requested slot', (tester) async {
+  testWidgets('#4077 repeated model labels keep distinguishable slot IDs and select the requested slot', (
+    tester,
+  ) async {
     await withSleepingChat(tester, 'shared-model', (host, container) async {
       host.onOpen = (req, socket) => socket.send({
         'id': req['id'],
@@ -1488,7 +1566,10 @@ void main() {
         },
         backend: 'acp:agy',
         activeChannel: AgentActiveChannelSummary.fromJson({
-          'id': 'one', 'name': 'One', 'transport': transport, 'fallbackModel': 'mapped/model',
+          'id': 'one',
+          'name': 'One',
+          'transport': transport,
+          'fallbackModel': 'mapped/model',
         }),
       );
     });
@@ -2675,6 +2756,118 @@ void main() {
       });
     });
   }
+
+  testWidgets('Codex observer only stops the latest opaque target and reports unconfirmed cancellation', (
+    tester,
+  ) async {
+    await withSleepingChat(
+      tester,
+      'pc-observer',
+      (host, container) async {
+        final controller = container.read(agentChatProvider.notifier);
+        await controller.wake();
+        void report(int? token) {
+          host.lastSocket!.send({
+            'op': 'events',
+            'key': host.key,
+            'instanceId': host.instanceId,
+            'activeTurn': token == null ? null : {'turn': 1, 'turnToken': token},
+            'events': [
+              if (token == null) {'type': 'turn.start', 'turn': 1},
+            ],
+          });
+        }
+
+        report(null);
+        await pumpFrames(tester);
+        expect(container.read(agentChatProvider).running, isTrue);
+        await controller.stop();
+        expect(host.cancelTargets, isEmpty);
+        expect(container.read(agentChatProvider).error, contains('只能查看'));
+        controller.dismissError();
+        report(-1);
+        report(-3);
+        await pumpFrames(tester);
+        host.onCancel = (req, socket) => socket.send({
+          'id': req['id'],
+          'ok': true,
+          'result': {'outcome': 'unknown'},
+        });
+        await controller.stop();
+        expect(host.cancelTargets.single, {'instanceId': host.instanceId, 'turnToken': -3});
+        final view = container.read(agentChatProvider);
+        expect(view.error, contains('没有确认停止'));
+        expect((view.running, view.stopping), (true, false));
+
+        host.onCancel = (req, socket) => socket.send({
+          'id': req['id'],
+          'ok': true,
+          'result': {
+            'outcome': 'unknown',
+            'error': {'code': 'read-only', 'message': 'read-only observer'},
+          },
+        });
+        await controller.stop();
+        expect(container.read(agentChatProvider).error, appL10n.agentCancelReadOnly);
+      },
+      backend: 'codex',
+      instanceId: 'codex/observer',
+    );
+  });
+
+  testWidgets('a new observer turn releases Stop and never receives the previous interrupt-and-send', (tester) async {
+    await withSleepingChat(
+      tester,
+      'pc-observer-replaced',
+      (host, container) async {
+        final controller = container.read(agentChatProvider.notifier);
+        await controller.wake();
+        void report(int number) {
+          host.lastSocket!.send({
+            'op': 'events',
+            'key': host.key,
+            'instanceId': host.instanceId,
+            'activeTurn': {'turn': number, 'turnToken': -number},
+            'events': [
+              if (number > 1) {'type': 'turn.end', 'turn': number - 1},
+              {'type': 'turn.start', 'turn': number},
+            ],
+          });
+        }
+
+        report(1);
+        await pumpFrames(tester);
+        late VoidCallback reject;
+        host.onCancel = (req, socket) {
+          reject = () => socket.send({
+            'id': req['id'],
+            'ok': true,
+            'result': {'outcome': 'unknown'},
+          });
+        };
+        final result = controller.interruptAndSend('only after the first turn');
+        await tester.pump();
+        expect(container.read(agentChatProvider).stopping, isTrue);
+        report(2);
+        await pumpFrames(tester);
+        reject();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 9));
+        expect(await result, isFalse);
+        final view = container.read(agentChatProvider);
+        expect((view.running, view.stopping, view.error), (true, false, null));
+        expect(host.requests.where((r) => r['op'] == 'submit'), isEmpty);
+        host.onCancel = null;
+        await controller.stop();
+        expect(host.cancelTargets, [
+          {'instanceId': host.instanceId, 'turnToken': -1},
+          {'instanceId': host.instanceId, 'turnToken': -2},
+        ]);
+      },
+      backend: 'codex',
+      instanceId: 'codex/observer',
+    );
+  });
 
   testWidgets('#4009 an older end cannot settle a newer turn', (tester) async {
     await withSleepingChat(tester, 'pc-late-idle', (host, container) async {

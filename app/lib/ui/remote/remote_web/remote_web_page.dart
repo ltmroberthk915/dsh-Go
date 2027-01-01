@@ -18,6 +18,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../../../l10n/l10n.dart';
+import '../../../remote/remote_idle.dart';
 import '../../../state/android_features.dart';
 import '../../../state/read_list_identity.dart';
 import '../../common/empty_view.dart';
@@ -366,6 +367,7 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(remoteWebOpenProvider(_carrier));
     final l10n = context.l10n;
     final controller = _controller;
     return PopScope<void>(
@@ -409,8 +411,7 @@ class _RemoteWebViewState extends ConsumerState<_RemoteWebView> {
                         children: [
                           if (controller != null && _root != null)
                             WebViewWidget(controller: controller, gestureRecognizers: _gestures),
-                          if (!_ready)
-                            Center(child: QuietSpinner(label: l10n.remoteWebOpening)),
+                          if (!_ready) Center(child: QuietSpinner(label: l10n.remoteWebOpening)),
                         ],
                       ),
               ),

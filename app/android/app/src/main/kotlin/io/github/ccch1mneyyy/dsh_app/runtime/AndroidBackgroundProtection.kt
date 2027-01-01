@@ -15,7 +15,6 @@ internal class AndroidBackgroundProtection private constructor(private val app: 
     private var locationFailed = false
 
     val isTurnRunning: Boolean get() = turnRunning || localWorkRunning
-    val isProtectionEnabled: Boolean get() = audioEnabled || locationEnabled
     private val audioEnabled get() = prefs.getBoolean("audio", false)
     private val locationEnabled get() = prefs.getBoolean("location", false)
     val locationEnabledInSystem get() = location.enabledInSystem

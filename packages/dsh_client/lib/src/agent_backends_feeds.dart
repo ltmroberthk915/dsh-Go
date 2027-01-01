@@ -330,7 +330,8 @@ class _SessionFeed {
     if (_awaitingState && snapshot['activeTurn'] == null) snapshot.remove('activeTurn');
     final active = _turnOf(view), ended = _endedTurnOf(snapshot);
     if (active != null && ended != null && active.instanceId == ended.instanceId) {
-      if (ended.turnToken >= active.turnToken) {
+      // Observer targets are opaque. A newer feed frame wins over the attachment.
+      if (active.turnToken < 0 || ended.turnToken < 0 || ended.turnToken >= active.turnToken) {
         snapshot['status'] = 'idle';
       } else {
         snapshot['activeTurn'] = view['activeTurn'];

@@ -12,6 +12,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 
 import '../l10n/l10n.dart';
+import '../remote/mobile_session_snapshot.dart';
 import 'ui_config_model.dart';
 import 'ui_config_parser.dart' show UiMessages;
 import 'ui_config_schema.dart';
@@ -224,8 +225,7 @@ class LocalUiConfigSource implements UiConfigSource, UiConfigStatusSink {
     await watch?.cancel();
   }
 
-  static bool _isConfig(String path) =>
-      path == 'ui.json' || path.endsWith('/ui.json') || path.endsWith(r'\ui.json');
+  static bool _isConfig(String path) => path == 'ui.json' || path.endsWith('/ui.json') || path.endsWith(r'\ui.json');
 
   static bool _touchesConfig(FileSystemEvent event) =>
       _isConfig(event.path) || (event is FileSystemMoveEvent && _isConfig(event.destination ?? ''));
@@ -293,8 +293,7 @@ class LocalUiConfigSource implements UiConfigSource, UiConfigStatusSink {
   /// `dsh-go/ui.status.json`: what the app applied, for the agent. Written
   /// only when it changes; removed when there is no ui.json.
   @override
-  Future<void> writeStatus(UiConfigLoad? load) =>
-      _statusWrites = _statusWrites.then((_) => _writeStatus(load));
+  Future<void> writeStatus(UiConfigLoad? load) => _statusWrites = _statusWrites.then((_) => _writeStatus(load));
 
   Future<void> _writeStatus(UiConfigLoad? load) async {
     final dir = _dir;
@@ -655,7 +654,7 @@ class DshUiRemoteHost implements UiRemoteHost {
       }
     }
     _lastKnownId = null;
-    return _pickRecentSessionId(await client.listSessions());
+    return _pickRecentSessionId(await MobileSessionSnapshot.read(client));
   }
 
   static String? _pickRecentSessionId(List<SessionSummary> sessions) {

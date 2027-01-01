@@ -194,16 +194,29 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
   }
 
   Future<void> _pickModel(String id) async {
+    if (_model != null || _effort != null) return;
     Feel.tick();
     setState(() => _model = id);
-    await pickAgentModel(ref, id);
-    if (mounted) setState(() => _model = null);
+    try {
+      await pickAgentModel(ref, id);
+    } finally {
+      if (mounted) setState(() => _model = null);
+    }
   }
 
   Future<void> _pickEffort(String? effort) async {
+    if (_model != null || _effort != null) return;
     setState(() => _effort = (effort,));
     _close?.cancel();
     final settle = AppMotion.reduced(context) ? Duration.zero : AppMotion.standard + const Duration(milliseconds: 120);
+    if (ref.read(agentPickerControlsProvider).view.capabilities.models.any((o) => o.speedGroup != null)) {
+      try {
+        await pickAgentEffort(ref, effort);
+      } finally {
+        if (mounted) setState(() => _effort = null);
+      }
+      return;
+    }
     _close = Timer(settle, () {
       if (mounted) Navigator.of(context).maybePop();
     });
@@ -238,18 +251,32 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
     final models = caps.models.isNotEmpty
         ? caps.models
         : [if (view.model case final id?) AgentOption(id: id, label: agentShortModel(id) ?? id)];
+    // Group only options explicitly linked by the Host. Other backends keep the flat picker.
+    final grouped = models.any((option) => option.speedGroup != null);
+    final model = grouped ? view.model : _model ?? view.model;
+    final selected = models.where((option) => option.id == model).firstOrNull;
+    bool sameSpeedGroup(AgentOption option) =>
+        option.speedGroup != null && option.group == selected?.group && option.speedGroup == selected?.speedGroup;
+    final speeds = models.where(sameSpeedGroup).toList();
+    final seen = <(String?, String)>{};
+    final cards = [
+      for (final option in models)
+        if (option.speedGroup == null || seen.add((option.group, option.speedGroup!)))
+          if (sameSpeedGroup(option)) selected! else option,
+    ];
     final groups = <String?, List<AgentOption>>{};
     // Distinct slots or relay routes may share a display name. Keep
     // both choices identifiable, including when a route is an alias.
     final labels = <String>{};
     final repeated = <String>{};
-    for (final option in models) {
+    for (final option in cards) {
       (groups[option.group] ??= []).add(option);
       if (!labels.add(option.label)) repeated.add(option.label);
     }
-    final model = _model ?? view.model;
-    final efforts = view.started && _model == null ? caps.efforts : caps.effortsFor(model);
-    final effort = _effort == null ? view.effort : _effort!.$1;
+    final efforts = view.started && _model == null && selected?.effortIds == null
+        ? caps.efforts
+        : caps.effortsFor(model);
+    final effort = grouped || _effort == null ? view.effort : _effort!.$1;
     final selectedEffort = efforts.any((e) => e.id == effort) ? effort : null;
     final explicitLevels = view.conversationKey != null && view.backendId.startsWith('acp:') && selectedEffort != null;
     bool channelModel(String? id) => id != null && id.startsWith('dsh-go-') && id.contains('/');
@@ -265,6 +292,24 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
       _ => null,
     };
     const inset = SheetTitleBar.inset;
+    Widget effortControl() => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SheetSectionLabel(l10n.viewModelEffort),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: inset),
+          child: SegmentedPill<String?>(
+            height: 40,
+            segments: [
+              PillSegment(null, l10n.commonDefault),
+              for (final e in efforts) PillSegment(e.id, effortLabel(e.id, e.label)),
+            ],
+            selected: efforts.any((e) => e.id == effort) ? effort : null,
+            onChanged: (next) => unawaited(_pickEffort(next)),
+          ),
+        ),
+      ],
+    );
 
     return SafeArea(
       top: false,
@@ -333,6 +378,31 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                 ),
               ),
+            if (grouped) ...[
+              if (_model != null || _effort != null) const LinearProgressIndicator(minHeight: 2),
+              if (speeds.length > 1) ...[
+                SheetSectionLabel(l10n.activityStepSpeed),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: inset),
+                  child: SegmentedPill<String>(
+                    height: 40,
+                    segments: [for (final option in speeds) PillSegment(option.id, option.speedLabel!)],
+                    selected: selected!.id,
+                    onChanged: (id) {
+                      if (id != model) unawaited(_pickModel(id));
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (efforts.isNotEmpty) effortControl(),
+              if (view.error case final error? when !canStart)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(inset, 8, inset, 0),
+                  child: Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                ),
+              const SizedBox(height: 16),
+            ],
             if (canStart) ...[
               if (view.error case final error?)
                 Padding(
@@ -383,7 +453,7 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
                 ),
               ),
             ],
-            if (efforts.isNotEmpty) ...[
+            if (!grouped && efforts.isNotEmpty) ...[
               if (models.isNotEmpty) const SizedBox(height: 16),
               SheetSectionLabel(l10n.viewModelEffort),
               Padding(

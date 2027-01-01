@@ -8,6 +8,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/notify_state.dart';
@@ -342,7 +343,12 @@ void main() {
     testWidgets('the handle goes back to native with the conversation on screen', (tester) async {
       final container = await _pumpHome(tester, _windows.first, session: 's1');
       await container.read(uiModeProvider.notifier).set(UiMode.web);
+      await container.read(agentBackendChoiceProvider.notifier).select('codex');
+      expect(container.read(activeAgentBackendProvider), 'codex');
       _page.post('DshAppState', jsonEncode({'session': 's4'}));
+      await tester.pump();
+      expect(container.read(agentBackendChoiceProvider), 'codex');
+      expect(container.read(viewedChatProvider)?.sessionId, 's4');
       await tester.tap(_handle);
       await tester.pumpAndSettle();
       expect(find.text('切回原生界面'), findsOneWidget);
@@ -352,6 +358,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(container.read(uiModeProvider).mode, UiMode.native);
       expect(container.read(currentSessionProvider), 's4');
+      expect(container.read(agentBackendChoiceProvider), isNull);
     });
 
     Future<void> askReopen(WidgetTester tester) async {
@@ -579,13 +586,16 @@ void main() {
     });
 
     testWidgets('a pet screenshot reaches the web composer as an unsent image', (tester) async {
-      final slot = Directory.systemTemp.createTempSync('dsh-web-screenshot');
+      // The launcher sends Android absolute paths. Keep the Windows fixture
+      // on the current drive so the same slash-rooted path resolves there.
+      final slot = (Platform.isWindows ? Directory.current : Directory.systemTemp).createTempSync('dsh-web-screenshot');
       addTearDown(() {
         if (slot.existsSync()) slot.deleteSync(recursive: true);
       });
       final image = File('${slot.path}/screenshot.png')..writeAsBytesSync(tinyPng);
       await _pumpHome(tester, _windows.first, session: 's1');
-      await _entries.push({'kind': 'screenshot', 'path': image.path});
+      final path = Platform.isWindows ? image.path.substring(2).replaceAll(r'\', '/') : image.path;
+      await _entries.push({'kind': 'screenshot', 'path': path});
       for (var i = 0; i < 40 && _composeCalls().isEmpty; i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
         await pumpFrames(tester, 2);
@@ -722,7 +732,13 @@ void main() {
     testWidgets('模式 switches to the web', (tester) async {
       SharedPreferences.setMockInitialValues({UiModeController.key: 'native'});
       await tester.pumpWidget(
-        testApp(Scaffold(body: SingleChildScrollView(child: ModeSheet(current: AppMode.work, onOpen: (_) {})))),
+        testApp(
+          Scaffold(
+            body: SingleChildScrollView(
+              child: ModeSheet(current: AppMode.work, onOpen: (_) {}),
+            ),
+          ),
+        ),
       );
       await tester.pumpAndSettle();
       final container = ProviderScope.containerOf(tester.element(find.byType(ModeSheet)));

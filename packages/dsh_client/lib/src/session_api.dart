@@ -445,6 +445,35 @@ class DshClient {
   /// and subagent sessions*. Filter archived ones with [watchWorkspaces].
   Future<List<SessionSummary>> listSessions() => _listSessions(null);
 
+  ({MuxGeneration generation, Object? scope, Future<List<SessionSummary>> read})? _snapshot;
+
+  /// Passive consumers reconnect together. Share only their overlapping
+  /// unfiltered reads on this live connection, never a completed result.
+  /// Explicit refreshes and pre-write checks keep using [listSessions].
+  Future<List<SessionSummary>> sessionSnapshot() {
+    if (carrier is! SessionListCarrier) return listSessions();
+    final generation = mux.generation;
+    if (generation == null) return listSessions();
+    final scope = mux.readScope;
+    final pending = _snapshot;
+    if (pending != null && identical(pending.generation, generation) && identical(pending.scope, scope)) {
+      return pending.read;
+    }
+    late final Future<List<SessionSummary>> read;
+    read = listSessions()
+        .then((rows) {
+          if (!identical(mux.generation, generation)) {
+            throw const DshTransportException('session/list: connection changed during snapshot');
+          }
+          return List<SessionSummary>.unmodifiable(rows);
+        })
+        .whenComplete(() {
+          if (identical(_snapshot?.read, read)) _snapshot = null;
+        });
+    _snapshot = (generation: generation, scope: scope, read: read);
+    return read;
+  }
+
   /// Prefer one side of the archive registry. Older Hosts and HTTP carriers
   /// still return the full list; callers keep filtering with [watchWorkspaces].
   Future<List<SessionSummary>> listSessionsFor(SessionArchiveFilter archivedFilter) =>

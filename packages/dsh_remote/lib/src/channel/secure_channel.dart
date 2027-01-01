@@ -93,6 +93,7 @@ class SecureChannel {
   final SecureMessageCodec _incoming = SecureMessageCodec();
   final Stopwatch _sinceInbound = Stopwatch()..start();
   final SecureMessageCodec _outgoing = SecureMessageCodec();
+  int _inboundFragments = 0;
   Completer<void>? _handshakeDone;
   void Function(Uint8List message)? _onMessage;
   void Function(SecureChannelClosed reason)? _onClosed;
@@ -119,6 +120,10 @@ class SecureChannel {
   SecureChannelClosed? get closedReason => _closedReason;
 
   int get maxMessageBytes => _outgoing.maxMessageBytes;
+
+  /// Progress on this channel only. Neither control pings nor unvalidated
+  /// data can keep a stalled RPC alive.
+  int get inboundFragments => _inboundFragments;
 
   void enableLargeMessages() {
     _incoming.enableLargeMessages();
@@ -188,8 +193,8 @@ class SecureChannel {
         throw const ProtocolError('Relay counter is duplicated or out of order.');
       }
       final message = _incoming.decode(_noise.decrypt(ciphertext));
-      // A large reply can span a health probe even when fragments keep arriving.
       _sinceInbound.reset();
+      if (message == null || message.length > secureFragmentChunkBytes) _inboundFragments++;
       if (message == null) return;
       final handler = _onMessage;
       if (handler == null) {

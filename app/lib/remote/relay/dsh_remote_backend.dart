@@ -32,8 +32,10 @@ class DshRemoteRelayBackend
     bool direct = true,
     Future<RemoteNetworkRoute> Function()? resolveNetworkRoute,
     Future<RemoteTransportPolicy> Function()? loadTransportPreference,
+    this.routeBusy,
     this._loadCompactHistory,
-  }) : account =
+  }) : _resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute,
+       account =
            account ??
            remote.RemoteAccount(
              secrets: _Secrets(secrets),
@@ -50,18 +52,20 @@ class DshRemoteRelayBackend
     this.direct = direct;
     if (account == null) {
       // Re-evaluate for each new tunnel, without disturbing a live turn.
-      this.account.preferredTransports = () async {
+      this.account.preferredRoute = () async {
         final policy = await loadTransportPreference?.call() ?? automaticRemoteTransport;
         final mobileOverride = policy.cellularRelay && policy.mode != RemoteTransportPreference.relayOnly;
         final route = mobileOverride || policy.mode == RemoteTransportPreference.automatic
             ? await resolveRemoteNetworkRoute(probe: resolveNetworkRoute)
             : RemoteNetworkRoute.unknown;
-        return transportsForRemoteRoute(route, policy: policy);
+        return (modes: transportsForRemoteRoute(route, policy: policy), cellular: route == RemoteNetworkRoute.remote);
       };
     }
   }
 
   final remote.RemoteAccount account;
+  final Future<RemoteNetworkRoute> Function() _resolveRoute;
+  final bool Function(remote.RemoteTunnelCarrier)? routeBusy;
   final Future<bool> Function()? _loadCompactHistory;
   final _loggedSessions = Expando<bool>('logged remote network');
 
@@ -261,7 +265,48 @@ class DshRemoteRelayBackend
   }
 
   @override
-  Future<bool> probe(DshClient client) => client.remoteCarrier?.probe() ?? Future.value(true);
+  Future<bool> probe(DshClient client) {
+    final carrier = client.remoteCarrier;
+    if (carrier == null) return Future.value(true);
+    final session = carrier.session;
+    final check = carrier.probe();
+    // A working RTC socket can keep using mobile data even after Wi-Fi
+    // becomes the default. A cellular hotspot may also offer LAN. Use the
+    // dial's native route, so a fixed policy or Wi-Fi P2P fallback stays up.
+    if (session != null && session.cellularRoute) {
+      return check.then((healthy) async {
+        if (!healthy || carrier.session != session || session.isClosed) return healthy;
+        // A resume can also be reading workspace settings. Give short reads
+        // time to finish without interrupting calls, transfers or terminals.
+        for (final delay in const [Duration.zero, Duration(seconds: 1), Duration(seconds: 3)]) {
+          if (delay != Duration.zero) await Future<void>.delayed(delay);
+          if (carrier.session != session || session.isClosed || carrier.isSuspended) break;
+          final route = await _resolveRoute();
+          if (route == RemoteNetworkRoute.remote) break;
+          if (route == RemoteNetworkRoute.unknown) continue;
+          if (carrier.session != session || session.isClosed || carrier.isSuspended) break;
+          if (routeBusy?.call(carrier) == true) continue;
+          if (carrier.reselectRouteIfIdle()) break;
+        }
+        return true;
+      });
+    }
+    if (session == null || pathOf(client) != RelayPath.lan) return check;
+
+    // Android can leave the previous LAN peer open after switching to cellular.
+    // Keep a working peer (including slow, fragmented replies), and only retire
+    // the exact silent session we probed. Its mux owns the fresh handshake.
+    const grace = Duration(seconds: 2);
+    bool silent() => carrier.session == session && !session.isClosed && session.rpc.sinceInbound >= grace;
+    return check.timeout(
+      grace,
+      onTimeout: () async {
+        if (!silent() || await _resolveRoute() != RemoteNetworkRoute.remote || !silent()) return check;
+        await session.close();
+        return false;
+      },
+    );
+  }
 
   @override
   RelayPath? pathOf(DshClient client) {
@@ -545,12 +590,15 @@ class DshRemoteRelayBackend
     'CONNECTION_FAILED' => switch (failure.message) {
       'The direct connection closed: ICE RTCIceConnectionStateFailed' => HostLinkDiagnosticCode.remoteIceFailed,
       'The direct connection closed: ICE RTCIceConnectionStateClosed' => HostLinkDiagnosticCode.remoteIceClosed,
-      'The direct connection closed: connection RTCPeerConnectionStateFailed' => HostLinkDiagnosticCode.remotePeerFailed,
-      'The direct connection closed: connection RTCPeerConnectionStateClosed' => HostLinkDiagnosticCode.remotePeerClosed,
+      'The direct connection closed: connection RTCPeerConnectionStateFailed' =>
+        HostLinkDiagnosticCode.remotePeerFailed,
+      'The direct connection closed: connection RTCPeerConnectionStateClosed' =>
+        HostLinkDiagnosticCode.remotePeerClosed,
       'The direct connection closed: DataChannel closed' => HostLinkDiagnosticCode.remoteDataChannelClosed,
       'Control socket failed.' || 'Control socket write failed.' => HostLinkDiagnosticCode.remoteControlSocketFailed,
       'Control authorization lease expired.' => HostLinkDiagnosticCode.remoteControlLeaseExpired,
-      'Relay data socket failed.' || 'Relay data socket write failed.' => HostLinkDiagnosticCode.remoteRelaySocketFailed,
+      'Relay data socket failed.' ||
+      'Relay data socket write failed.' => HostLinkDiagnosticCode.remoteRelaySocketFailed,
       'Relay data socket closed.' => HostLinkDiagnosticCode.remoteRelaySocketClosed,
       'The Host detached from the Relay node.' => HostLinkDiagnosticCode.remoteRelayHostDetached,
       _ => HostLinkDiagnosticCode.remoteConnectionFailed,

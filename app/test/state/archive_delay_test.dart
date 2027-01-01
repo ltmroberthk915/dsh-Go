@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/drawer_view_state.dart';
@@ -105,6 +106,17 @@ void main() {
     addTearDown(p.release);
     return p;
   }
+
+  testWidgets('undo restores the DSH selection without taking over a newly chosen engine', (tester) async {
+    final (_, scope) = await start(tester);
+    final pending = plan(scope, ['s1']);
+    expect(scope.read(currentSessionProvider), isNull);
+    await scope.read(agentBackendChoiceProvider.notifier).select('codex');
+    expect(pending.undo(), isTrue);
+    await _settle(tester);
+    expect(scope.read(currentSessionProvider), 's1');
+    expect(scope.read(agentBackendChoiceProvider), 'codex');
+  });
 
   for (final bulk in [false, true]) {
     testWidgets('real drawer delays archive and undo sends zero requests: bulk=$bulk', (tester) async {
@@ -257,10 +269,7 @@ void main() {
     expect(container.read(currentSessionProvider), isNull);
     await tester.pump(const Duration(seconds: 4));
     await _settle(tester);
-    expect(host.argsOf('workspace/archiveSession').map((call) => (call['request'] as Map)['sessionId']), [
-      's1',
-      's2',
-    ]);
+    expect(host.argsOf('workspace/archiveSession').map((call) => (call['request'] as Map)['sessionId']), ['s1', 's2']);
     expect((await outer.done)!.archived, ['s2']);
     expect(container.read(sessionsProvider).value!.map((s) => s.sessionId), ['s3']);
   });

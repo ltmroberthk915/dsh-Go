@@ -9,8 +9,9 @@ import 'dart:ui' show Tristate;
 import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
-import 'package:dsh_app/state/drawer_view_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/drawer_view_state.dart';
+import 'package:dsh_app/state/read_list_identity.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/workspaces_state.dart';
 import 'package:dsh_app/ui/common/breadcrumb_row.dart';
@@ -217,6 +218,7 @@ void main() {
 
       // An empty workspace says so.
       await _openSwitcher(tester);
+      expect(find.descendant(of: find.byType(WorkspaceSheet), matching: find.text('0')), findsWidgets);
       await tester.tap(find.text('notes'));
       await _settle(tester);
       expect(find.text('这里还没有对话'), findsOneWidget);
@@ -226,6 +228,37 @@ void main() {
       await _settle(tester);
       expect(_titles(tester), hasLength(6));
       expect(container.read(workspacePrefsProvider).selected, isNull);
+    });
+
+    testWidgets('paired DSH searches and selects unregistered folders without claiming their chats', (tester) async {
+      const host = HostRef.relay('paired-dsh');
+      final carrier = sampleWorkspaceHost()
+        ..seedWorkspace('/root/archive')
+        ..seedWorkspace('/root/notes-2');
+      carrier.sessions.singleWhere((s) => s['sessionId'] == 's5')['cwd'] = r'D:\Code\Old';
+      final client = DshClient.withCarrier(carrier);
+      addTearDown(client.close);
+      await client.mux.start();
+      final conn = HostConnection(client: client, isLocal: false, kind: host.kind, hostId: host.id);
+      final c = await _pump(tester, Scaffold(body: WorkspaceSwitcher(onManage: () {})), [
+        ...workspaceOverrides(carrier, connection: conn, livePrefs: true),
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        readListIdentityProvider.overrideWithValue(const ReadListIdentity('paired-dsh')),
+      ]);
+      await _openSwitcher(tester);
+      await tester.enterText(find.byType(EditableText), 'd:/code/old');
+      await _settle(tester);
+      final folder = find.widgetWithText(ListPageRow, 'Old');
+      expect(tester.widget<ListPageRow>(folder).meta, '1');
+      await tester.tap(folder);
+      await _settle(tester);
+      expect(c.read(drawerScopeProvider)!.sessions.map((s) => s.sessionId), ['s5']);
+      expect(c.read(workspacePrefsProvider).selected, isNull);
+      expect(carrier.argsOf('workspace/create'), isEmpty);
+      await _openSwitcher(tester);
+      await tester.tap(find.widgetWithText(ListPageRow, '全部对话'));
+      await _settle(tester);
+      expect(c.read(drawerScopeProvider)!.sessions, hasLength(6));
     });
 
     testWidgets('switcher searches locally by title, both paths and group without reordering', (tester) async {
@@ -696,10 +729,7 @@ void main() {
           Builder(
             builder: (context) => TextButton(onPressed: () => addWorkspace(context), child: const Text('open')),
           ),
-          [
-            ...relayOverrides(host),
-            activeHostProvider.overrideWith(() => _FixedHost(const HostRef.relay('remote'))),
-          ],
+          [...relayOverrides(host), activeHostProvider.overrideWith(() => _FixedHost(const HostRef.relay('remote')))],
         );
         await tester.tap(find.text('open'));
         await _settle(tester);
@@ -742,8 +772,7 @@ void main() {
     });
 
     testWidgets('Remote creation follows the current listing and never registers a workspace', (tester) async {
-      final host = FakeWorkspaceHost(folders: ['/root/code'])
-        ..createByPath['/root/code'] = true;
+      final host = FakeWorkspaceHost(folders: ['/root/code'])..createByPath['/root/code'] = true;
       await _pump(tester, const DirectoryBrowserPage(), relayOverrides(host));
       expect(find.byTooltip('新建文件夹'), findsNothing);
       await tester.tap(find.text('code'));
@@ -1178,9 +1207,8 @@ void main() {
           body: Builder(
             builder: (context) => TextButton(
               onPressed: () async {
-                picked = await Navigator.of(context).push<String>(
-                  MaterialPageRoute(builder: (_) => const DirectoryBrowserPage(start: r'C:\work')),
-                );
+                picked = await Navigator.of(context)
+                    .push<String>(MaterialPageRoute(builder: (_) => const DirectoryBrowserPage(start: r'C:\work')));
               },
               child: const Text('open'),
             ),
@@ -1214,12 +1242,8 @@ void main() {
       ('SSH', (host) => workspaceHost(host, local: false)),
       (
         'Relay',
-        (host) => HostConnection(
-          client: DshClient.withCarrier(host),
-          isLocal: false,
-          kind: HostKind.relay,
-          hostId: 'remote',
-        ),
+        (host) =>
+            HostConnection(client: DshClient.withCarrier(host), isLocal: false, kind: HostKind.relay, hostId: 'remote'),
       ),
     ]) {
       final (label, buildConnection) = entry;
@@ -1235,9 +1259,8 @@ void main() {
             body: Builder(
               builder: (context) => TextButton(
                 onPressed: () async {
-                  picked = await Navigator.of(context).push<String>(
-                    MaterialPageRoute(builder: (_) => const DirectoryBrowserPage(confirmLabel: '添加')),
-                  );
+                  picked = await Navigator.of(context)
+                      .push<String>(MaterialPageRoute(builder: (_) => const DirectoryBrowserPage(confirmLabel: '添加')));
                 },
                 child: const Text('open'),
               ),
@@ -1300,54 +1323,55 @@ void main() {
       expect(container.read(workspacesProvider).byId(selected)?.path, r'C:\work\proj');
     });
 
-    testWidgets('entering a path bypasses pickerUnavailable on a paired remote computer and lets the host validate it', (
-      tester,
-    ) async {
-      final picker = _installFakeSystemPicker()..queue.add(r'C:\should-not-be-picked');
-      final host = FakeWorkspaceHost(browse: false, folders: ['/home/dev/proj']);
-      final container = await _pump(
-        tester,
-        Scaffold(
-          body: Builder(
-            builder: (context) => TextButton(onPressed: () => addWorkspace(context), child: const Text('add')),
+    testWidgets(
+      'entering a path bypasses pickerUnavailable on a paired remote computer and lets the host validate it',
+      (tester) async {
+        final picker = _installFakeSystemPicker()..queue.add(r'C:\should-not-be-picked');
+        final host = FakeWorkspaceHost(browse: false, folders: ['/home/dev/proj']);
+        final container = await _pump(
+          tester,
+          Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(onPressed: () => addWorkspace(context), child: const Text('add')),
+            ),
           ),
-        ),
-        [
-          ...workspaceOverrides(host, livePrefs: true, connection: pairedComputerConnection(host)),
-          activeHostProvider.overrideWith(() => _FixedHost(const HostRef.computer('paired-mac'))),
-        ],
-      );
+          [
+            ...workspaceOverrides(host, livePrefs: true, connection: pairedComputerConnection(host)),
+            activeHostProvider.overrideWith(() => _FixedHost(const HostRef.computer('paired-mac'))),
+          ],
+        );
 
-      // Invalid path on the host: submitted to workspace/create and rejected by the host.
-      await tester.tap(find.text('add'));
-      await _settle(tester);
-      await tester.tap(find.text('输入路径'));
-      await _settle(tester);
-      await tester.enterText(find.byType(TextField), '/home/dev/missing');
-      await tester.tap(find.text('前往'));
-      await _settle(tester);
-      expect(picker.calls, isEmpty);
-      expect(host.argsOf('workspace/create').single, {
-        'request': {'path': '/home/dev/missing'},
-      });
-      expect(find.text('这个文件夹不能用作工作区'), findsOneWidget);
+        // Invalid path on the host: submitted to workspace/create and rejected by the host.
+        await tester.tap(find.text('add'));
+        await _settle(tester);
+        await tester.tap(find.text('输入路径'));
+        await _settle(tester);
+        await tester.enterText(find.byType(TextField), '/home/dev/missing');
+        await tester.tap(find.text('前往'));
+        await _settle(tester);
+        expect(picker.calls, isEmpty);
+        expect(host.argsOf('workspace/create').single, {
+          'request': {'path': '/home/dev/missing'},
+        });
+        expect(find.text('这个文件夹不能用作工作区'), findsOneWidget);
 
-      // Valid path on the host: registered and selected cleanly.
-      await tester.tap(find.text('add'));
-      await _settle(tester);
-      await tester.tap(find.text('输入路径'));
-      await _settle(tester);
-      await tester.enterText(find.byType(TextField), '/home/dev/proj');
-      await tester.tap(find.text('前往'));
-      await _settle(tester);
-      expect(picker.calls, isEmpty);
-      expect(find.byType(DirectoryBrowserPage), findsNothing);
-      expect(host.argsOf('workspace/create').last, {
-        'request': {'path': '/home/dev/proj'},
-      });
-      final selected = container.read(workspacePrefsProvider).selected;
-      expect(container.read(workspacesProvider).byId(selected)?.path, '/home/dev/proj');
-    });
+        // Valid path on the host: registered and selected cleanly.
+        await tester.tap(find.text('add'));
+        await _settle(tester);
+        await tester.tap(find.text('输入路径'));
+        await _settle(tester);
+        await tester.enterText(find.byType(TextField), '/home/dev/proj');
+        await tester.tap(find.text('前往'));
+        await _settle(tester);
+        expect(picker.calls, isEmpty);
+        expect(find.byType(DirectoryBrowserPage), findsNothing);
+        expect(host.argsOf('workspace/create').last, {
+          'request': {'path': '/home/dev/proj'},
+        });
+        final selected = container.read(workspacePrefsProvider).selected;
+        expect(container.read(workspacesProvider).byId(selected)?.path, '/home/dev/proj');
+      },
+    );
   });
 
   group('a new conversation with no workspace selected', () {

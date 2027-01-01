@@ -6,6 +6,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../runtime/runtime_bridge.dart';
 import '../runtime/runtime_state.dart';
 import 'android_features.dart' show operatingSystemProvider;
+import 'hosts_state.dart' show activeHostProvider;
+import 'settings_state.dart' show settingsProvider;
+
+/// A remote launch need not boot a second, local engine. An explicit
+/// choice still applies across hosts, including for local scheduled work.
+final localAutoStartProvider = Provider<bool>((ref) {
+  final settings = ref.watch(settingsProvider);
+  return settings.startsLocalOnLaunch(remote: !ref.watch(activeHostProvider.select((host) => host.isLocal)));
+});
 
 /// Multi-step engine actions built on [localRuntimeProvider].
 ///

@@ -53,10 +53,10 @@ class RemoteEvent {
 }
 
 class _Pending {
-  _Pending(this.method, this.completer, this.timer);
+  _Pending(this.method, this.completer);
   final String method;
   final Completer<Object?> completer;
-  final Timer timer;
+  late Timer timer;
 }
 
 /// Request/response correlation by message id, events fan-out, deadlines.
@@ -116,18 +116,37 @@ class RemoteRpcClient {
     final request = RemoteMessage.rpcRequest(method, params);
     final completer = Completer<Object?>();
     final deadline = timeout ?? defaultTimeout;
-    final timer = Timer(deadline, () {
+    final pending = _Pending(method, completer);
+    // A directory may take longer than the probe or stream-open timeout.
+    // Fragments of one response must stay contiguous, so allow the same
+    // request to finish while bytes arrive. Never replay or extend writes.
+    final watch = method == 'harness.transport.describe' || method == 'harness.remote.stream.open';
+    final elapsed = watch ? (Stopwatch()..start()) : null;
+    var fragments = _channel.inboundFragments;
+    void expire() {
+      if (elapsed != null && _channel.inboundFragments != fragments) {
+        final idleLeft = deadline - sinceInbound;
+        final budget = deadline * 3 - elapsed.elapsed;
+        final wait = idleLeft < budget ? idleLeft : budget;
+        if (wait.inMilliseconds > 0) {
+          fragments = _channel.inboundFragments;
+          pending.timer = Timer(wait, expire);
+          return;
+        }
+      }
       _reject(
         request.id,
         RemoteRpcException(
           'RPC_TIMEOUT',
-          'RPC $method timed out after ${deadline.inMilliseconds} ms.',
+          'RPC $method timed out after ${elapsed?.elapsedMilliseconds ?? deadline.inMilliseconds} ms.',
           retryable: true,
           isLocal: true,
         ),
       );
-    });
-    _pending[request.id] = _Pending(method, completer, timer);
+    }
+
+    pending.timer = Timer(deadline, expire);
+    _pending[request.id] = pending;
     final Uint8List encoded;
     try {
       encoded = request.encode();

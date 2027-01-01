@@ -164,7 +164,7 @@ class _WebHomeState extends ConsumerState<WebHome> {
   void _onSession(DshWebLink link, String? id) {
     if (!identical(link, _link) || id == _webSession) return;
     _webSession = id;
-    ref.read(currentSessionProvider.notifier).select(id);
+    ref.read(currentSessionProvider.notifier).remember(id);
   }
 
   void _take(WebOpenRequest request) {
@@ -228,7 +228,7 @@ class _WebHomeState extends ConsumerState<WebHome> {
   /// 切回原生界面: the native home opens on the conversation the page shows.
   Future<void> _toNative() async {
     final id = _webSession;
-    if (id != null && ref.read(currentSessionProvider) != id) {
+    if (id != null) {
       ref.read(currentSessionProvider.notifier).select(id);
     }
     await ref.read(uiModeProvider.notifier).set(UiMode.native);

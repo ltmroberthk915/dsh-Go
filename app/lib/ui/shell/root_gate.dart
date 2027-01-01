@@ -347,13 +347,18 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   Future<void> _maybeAutoStart() async {
     if (_autoStartDone) return;
-    _autoStartDone = true;
+    // During restoration the host temporarily looks local.
     if (!ref.read(settingsProvider).autoStartLocalExplicit) {
       await ref.read(activeHostProvider.notifier).ready;
-      if (!mounted) return;
+      if (!mounted || _autoStartDone || _step != null) return;
     }
-    final settings = ref.read(settingsProvider);
-    if (!settings.startsLocalOnLaunch(remote: !ref.read(activeHostProvider).isLocal)) return;
+    if (!ref.read(localAutoStartProvider)) {
+      // Defer the default until the first switch to 本机. A disabled
+      // preference, on the other hand, completes the launch decision.
+      _autoStartDone = ref.read(operatingSystemProvider) != 'android' || !ref.read(settingsProvider).autoStartLocal;
+      return;
+    }
+    _autoStartDone = true;
     final status = ref.read(localRuntimeProvider).status;
     // After repeated crashes with automatic safe mode off, the failure card
     // waits for the user instead of starting again.
@@ -520,6 +525,9 @@ class _RootGateState extends ConsumerState<RootGate> {
         child = const RemoteScreen();
       } else {
         if (!isDesktop && !remoteOnly && !_autoStartDone) {
+          ref.listen(activeHostProvider.select((host) => host.isLocal), (_, local) {
+            if (local) unawaited(_maybeAutoStart());
+          });
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) unawaited(_maybeAutoStart());
           });

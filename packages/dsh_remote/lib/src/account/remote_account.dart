@@ -427,6 +427,10 @@ class RemoteAccount {
   /// ICE pair. Exceptions or a stalled hint retain automatic defaults.
   Future<List<RemoteTransportMode>> Function()? preferredTransports;
 
+  /// Bundles the native route with its policy for the same dial. A phone
+  /// serving a hotspot can report cellular while still offering LAN.
+  Future<({List<RemoteTransportMode> modes, bool cellular})> Function()? preferredRoute;
+
   /// Payload-free fallback code ([RemoteNetworkFallbackReason.name]), never
   /// raw native exception text, SDP or candidate addresses.
   void Function(String reason)? onDirectFallback;
@@ -1470,7 +1474,16 @@ class RemoteAccount {
             _directCooldown[host.id] = until;
             _turnCooldown[host.id] = until;
           case RemoteTransportMode.relay:
-            break;
+            // The connection may have outlived the initial ICE cooldown.
+            // Recover on a fresh Relay assignment after a data-only loss.
+            // A cooldown-only selection must not refresh its own cooldown.
+            if (transport is RelayTransport &&
+                transport.lostRelayData &&
+                selection.fallbackReason != null &&
+                selection.fallbackReason != RemoteNetworkFallbackReason.directRecentlyFailed) {
+              _directCooldown[host.id] = until;
+              _turnCooldown[host.id] = until;
+            }
         }
       }),
     );
@@ -1583,6 +1596,7 @@ class RemoteAccount {
         hasDsh: hasDsh,
         gatewayId: gatewayId,
         transport: transport.mode.name,
+        cellularRoute: route.cellularRoute,
         networkDiagnostics: snapshot(),
         inspectNetwork: () async {
           if (transport is WebRtcTransport) await transport.inspectNetwork();
@@ -1629,9 +1643,18 @@ class RemoteAccount {
       );
     }
     var preferred = RemoteTransportMode.values;
+    route.cellularRoute = false;
     try {
       final hint = preferredTransports;
-      if (hint != null) preferred = (await hint().timeout(const Duration(milliseconds: 500))).toSet().toList();
+      final routeHint = preferredRoute;
+      const limit = Duration(milliseconds: 500);
+      if (hint != null) {
+        preferred = (await hint().timeout(limit)).toSet().toList();
+      } else if (routeHint != null) {
+        final result = await routeHint().timeout(limit);
+        preferred = result.modes.toSet().toList();
+        route.cellularRoute = result.cellular;
+      }
     } on Object {
       // Native connectivity can be unavailable during startup.
     }

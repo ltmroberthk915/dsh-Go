@@ -178,7 +178,10 @@ class DshMux {
   void _publishHostEvent(HostEvent event) {
     // Retire stale reads before broadcasting. A listener that joined after
     // ready can see the change before a listener still draining its queue.
-    if (event is SessionAddedEvent || event is SessionRemovedEvent || event is SessionStatusEvent) {
+    if (event is SessionAddedEvent ||
+        event is SessionRemovedEvent ||
+        event is SessionStatusEvent ||
+        event is SessionActivityEvent) {
       _sessionListScope = Object();
     }
     if (event is CredentialUpdatedEvent ||
@@ -219,6 +222,10 @@ class DshMux {
 
   /// The current delivery, which can change while a response is in flight.
   HostEvent? pendingRequest(String eventId) => _pendingRequests[eventId];
+
+  /// Endpoints only: a connection owner may park recoverable observers, but
+  /// must leave e.g. terminal leases alone.
+  Iterable<String> get activeStreamEndpoints => _streams.values.map((stream) => stream.endpoint);
 
   /// Starts connecting (if needed) and resolves with the first ready generation.
   Future<MuxGeneration> start({Duration? timeout}) => ready(timeout: timeout);

@@ -2,10 +2,12 @@ package io.github.ccch1mneyyy.dsh_app.notify
 
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.TASK_LOG_TAG
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -93,6 +95,7 @@ class NotifyPlugin :
     }
 
     private fun deliver(tap: Map<String, Any?>) {
+        Log.i(TASK_LOG_TAG, "sessionNotificationTap")
         val s = sink
         if (s != null) s.success(tap) else pendingTap = tap
     }

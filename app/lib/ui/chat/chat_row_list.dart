@@ -29,6 +29,7 @@ class ChatRowList extends ConsumerStatefulWidget {
     super.key,
     required this.rows,
     required this.buildRow,
+    this.syncing = false,
     this.turns = const [],
     this.waiting = 0,
     this.onLoadEarlier,
@@ -42,6 +43,7 @@ class ChatRowList extends ConsumerStatefulWidget {
 
   final List<ChatRow> rows;
   final Widget Function(ChatRow row) buildRow;
+  final bool syncing;
 
   /// The conversation's turns: where the running one starts (it stays below
   /// the center), and which one just ended.
@@ -151,6 +153,7 @@ class _ChatRowListState extends ConsumerState<ChatRowList>
   @override
   void didUpdateWidget(ChatRowList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncing && !widget.syncing) _restoreLayout();
     if (oldWidget.toTop != widget.toTop) {
       if (oldWidget.toTop?.onTap == _goToTop) oldWidget.toTop?.onTap = null;
       widget.toTop?.onTap = _goToTop;

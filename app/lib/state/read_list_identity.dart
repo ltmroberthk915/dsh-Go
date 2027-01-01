@@ -112,6 +112,13 @@ MuxGeneration? watchReadListGeneration(Ref ref, DshClient client) {
   return client.mux.generation;
 }
 
+/// A reconnect may keep the client. Use the current sample even before the
+/// stream's first event, so attaching a listener doesn't trigger a second read.
+({DshConnectionState state, MuxGeneration? generation}) watchReadListMux(Ref ref, DshClient client) {
+  ref.watch(_readListMuxProvider(client));
+  return (state: client.mux.state, generation: client.mux.generation);
+}
+
 /// A previous connection carried through AsyncLoading is not a live source.
 /// Host identity must match the selection even if both views share a client.
 HostConnection? selectedHostConnection(AsyncValue<HostConnection?> value, HostRef selected) {

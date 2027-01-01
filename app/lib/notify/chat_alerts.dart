@@ -29,6 +29,7 @@ import '../l10n/l10n.dart';
 import '../l10n/phone_tools.dart';
 import '../l10n/question_text.dart';
 import '../media/media_format.dart' show chatTitleShown;
+import '../remote/mobile_session_snapshot.dart';
 import '../state/hosts_state.dart';
 import '../state/turn_failure_text.dart';
 
@@ -419,7 +420,7 @@ class DshAlertSource implements AlertSource {
   bool get connected => client.mux.generation != null;
 
   @override
-  Future<List<SessionSummary>> listSessions() => client.listSessions();
+  Future<List<SessionSummary>> listSessions() => MobileSessionSnapshot.read(client);
 
   @override
   Future<ToolCallPart?> approvalCall(ApprovalRequest request) async {
@@ -511,17 +512,21 @@ class HostAlertTracker {
     this.isCompanionAttached,
     this.announceDelay = const Duration(milliseconds: 800),
     this.reconcileDelay = const Duration(seconds: 3),
+    bool androidTunnel = false,
     Duration? externalPollInterval,
-    this.retryDelays = const [
-      Duration(milliseconds: 250),
-      Duration(milliseconds: 1500),
-      Duration(milliseconds: 4000),
-    ],
+    this.retryDelays = const [Duration(milliseconds: 250), Duration(milliseconds: 1500), Duration(milliseconds: 4000)],
   }) : externalPollInterval =
-           externalPollInterval ?? (host.kind == HostKind.computer ? defaultComputerPollInterval : null);
+           externalPollInterval ??
+           (host.kind != HostKind.computer
+               ? null
+               : androidTunnel
+               ? const Duration(minutes: 2)
+               : defaultComputerPollInterval);
 
   /// Periodic resync interval on computer hosts where another DSH process
   /// (e.g. DSH Desktop) may complete turns without emitting `$events` on `dsh web`.
+  /// Android tunnels use a longer fallback since each poll transfers the
+  /// entire catalogue. Live events and reconciliation of known work stay immediate.
   static const defaultComputerPollInterval = Duration(seconds: 15);
   static const _maxExternalProbes = 5;
 
@@ -580,6 +585,7 @@ class HostAlertTracker {
   final Map<String, bool> _running = {};
   final Map<String, DateTime> _lastUpdatedAt = {};
   bool _seeded = false;
+
   /// Pre-existing external cold sessions discovered at initial seed that have
   /// not yet had their baseline `lastTurn` seq recorded in [_turnsSeen].
   final Set<String> _unseededHistoricalExternal = {};
@@ -658,7 +664,10 @@ class HostAlertTracker {
   }
 
   /// Explicitly reconciles session list state with the host.
-  Future<void> resync() => _resync();
+  Future<void> resync() {
+    if (source case DshAlertSource(:final client)) MobileSessionSnapshot.request(client);
+    return _resync();
+  }
 
   /// Notes that a prompt was just submitted on [sessionId], so even a fast-fail
   /// turn whose `running=true` edge was missed still probes `lastTurn` on idle.
@@ -718,6 +727,11 @@ class HostAlertTracker {
         _stale = {..._requests.keys};
         _reconcile?.cancel();
         _reconcile = Timer(reconcileDelay, _dropStale);
+        // A missed terminal edge or a just-submitted prompt needs the
+        // authoritative answer even when the DSH drawer isn't on screen.
+        if (_running.containsValue(true) || _pendingIdle.isNotEmpty || _awaitingTurn.isNotEmpty) {
+          if (source case DshAlertSource(:final client)) MobileSessionSnapshot.request(client);
+        }
         unawaited(_resync());
       case ApprovalRequestedEvent(:final request):
         _onRequest(
@@ -767,6 +781,9 @@ class HostAlertTracker {
         if (running || was != false || awaiting) _statusRevision[sessionId] = ++_revision;
         if (running) _pendingIdle.remove(sessionId);
         if (!running && (was != false || awaiting)) {
+          // A repeated idle receipt must not wake the entire catalogue.
+          // A real or previously unknown completion still reconciles now.
+          if (source case DshAlertSource(:final client)) MobileSessionSnapshot.request(client);
           _pendingIdle.add(sessionId);
           unawaited(_onIdle(sessionId, provenance: provenance, freshness: wasLive ? 'live' : 'reconciled'));
         }
@@ -915,7 +932,8 @@ class HostAlertTracker {
             error is DshTransportException ||
             error is DshCarrierLostException ||
             error is DshProtocolException ||
-            error is DshHttpException && (error.statusCode >= 500 || error.statusCode == 408 || error.statusCode == 429) ||
+            error is DshHttpException &&
+                (error.statusCode >= 500 || error.statusCode == 408 || error.statusCode == 429) ||
             error is DshRemoteException && (error.code == 'gateway/internal' || error.details['retryable'] == true);
         if (!current()) return;
         if (!retryable) {

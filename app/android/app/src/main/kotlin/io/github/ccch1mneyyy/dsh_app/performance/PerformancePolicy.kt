@@ -17,22 +17,18 @@ object PerformancePolicy {
     private const val ACTIVE_HOST = "flutter.active_host"
     private const val RESTORE_HOST = "flutter.remote_auto_connect_on_startup"
 
-    /** Mirrors HostRef.decode and ActiveHostController's cold-start preference. */
-    internal fun restoresRemote(restore: Boolean, raw: String?): Boolean {
-        if (!restore || raw.isNullOrEmpty()) return false
+    /** Let RootGate decide after restoration if the remembered host is remote or unreadable. */
+    internal fun localLaunch(restore: Boolean, raw: String?): Boolean {
+        if (!restore || raw == null) return true
         val host = try { JSONObject(raw) } catch (_: JSONException) { return false }
-        if ((host.opt("id") as? String).isNullOrEmpty()) return false
-        return when (host.opt("kind")) {
-            "ssh", "direct", "relay", "computer" -> true
-            else -> false
-        }
+        return host.opt("kind") == "local" && !(host.opt("id") as? String).isNullOrEmpty()
     }
 
     /** Facts were read on a worker. Re-read preferences at the decision, never store a derived default. */
     fun autoStart(context: Context, profile: DeviceProfile): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.contains(AUTO_START)) return prefs.getBoolean(AUTO_START, true)
-        if (restoresRemote(prefs.getBoolean(RESTORE_HOST, true), prefs.getString(ACTIVE_HOST, null))) return false
+        if (!localLaunch(prefs.getBoolean(RESTORE_HOST, true), prefs.getString(ACTIVE_HOST, null))) return false
         return PerformanceRules.autoStart(profile.tier, prefs.getString(MODE, null), null, hot(context))
     }
 

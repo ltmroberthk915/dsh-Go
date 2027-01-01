@@ -286,6 +286,27 @@ void main() {
     expect(backend.pathOf(wifi), RelayPath.turn);
   });
 
+  test('a broken sibling descriptor cannot block selecting a healthy host', () async {
+    final fixture = await _Fixture.start(attach: false);
+    fixture.server.devices[fixture.b.deviceId]!.descriptor.remove('identityKey');
+    await expectLater(fixture.backend.account.listHosts(), throwsA(isA<remote.RemoteConnectException>()));
+    fixture.gate.release();
+    await fixture.select(fixture.hostA);
+    final current = await fixture.ready(fixture.hostA);
+    expect((await current.client.listSessions()).map((session) => session.sessionId), ['session-a']);
+    expect(fixture.a.handshakes, hasLength(1));
+    expect(fixture.b.handshakes, isEmpty);
+    expect(fixture.server.protocolErrors, isEmpty);
+  });
+
+  test('a removed host cannot be resolved from the previous listing', () async {
+    final fixture = await _Fixture.start(attach: false);
+    fixture.server.devices[fixture.b.deviceId]!.revoked = true;
+    expect(await fixture.backend.resolveHost(fixture.b.deviceId), isNull);
+    expect(fixture.gate.calls, 0);
+    expect(fixture.b.handshakes, isEmpty);
+  });
+
   test('network kicks probe a healthy data plane instead of replacing it on route changes', () async {
     final server = await FakeRemoteServer.start();
     addTearDown(() => server.close().timeout(_guard));
@@ -362,6 +383,116 @@ void main() {
     expect(status.error!.retryable, isTrue);
     expect(server.protocolErrors, isEmpty);
   });
+
+  for (final parked in [false, true]) {
+    final scenario = parked ? 'background wake' : 'silent LAN peer';
+    test('Wi-Fi to mobile ($scenario) selects a fresh route without restarting the client', () async {
+      final server = await FakeRemoteServer.start();
+      addTearDown(() => server.close().timeout(_guard));
+      server.webrtc = true;
+      final network = FakeRtcNetwork();
+      final host = await FakeRemoteHost.start(server)
+        ..webrtc = true
+        ..rtcNetwork = network;
+      addTearDown(() => host.close().timeout(_guard));
+      await host.goOffline();
+      await host.goOnline();
+      host.handlers['session/list'] = (_) => {
+        'ok': true,
+        'value': {'items': <Object?>[]},
+      };
+      var route = RemoteNetworkRoute.local;
+      var busy = false;
+      var busyChecks = 0;
+      final backend = DshRemoteRelayBackend(
+        secrets: app_secrets.MemorySecretStore(),
+        serverUrl: server.url,
+        peerConnector: network.connector,
+        resolveNetworkRoute: () async => route,
+        routeBusy: (_) {
+          busyChecks++;
+          return busy;
+        },
+      );
+      addTearDown(() => backend.close().timeout(_guard));
+      await backend.loginWithPassword(FakeRemoteServer.account, FakeRemoteServer.password);
+      final target = (await backend.listHosts()).single;
+      backend.approveHost(target);
+      final link = RelayHostLink(backend: backend, hostId: target.id, resolveHost: () async => target);
+      addTearDown(() => link.close().timeout(_guard));
+      final client = await link.open().timeout(_guard);
+      final carrier = client.remoteCarrier!;
+      final original = carrier.session!;
+      expect(original.transport, 'lan');
+      final next = client.mux.generations.firstWhere((generation) => generation.number > 1);
+      if (parked) expect(carrier.suspendIfIdle(), isTrue);
+      route = RemoteNetworkRoute.remote;
+      network.stats = pairStats('srflx', '203.0.113.4', 'srflx', '198.51.100.5');
+      HostLinkPhase? phaseAtKick;
+      if (parked) {
+        // Simulate a delayed network callback as the new Host sends ready.
+        host.readyFrame = (seq) {
+          host.readyFrame = null;
+          phaseAtKick = link.status.phase;
+          link.kick();
+          return {
+            'type': 'ready',
+            'clientId': 'remote-client-$seq',
+            'host': {'home': '/home/host'},
+          };
+        };
+        carrier.resume();
+      } else {
+        host.stallDescribe = true;
+        link.kick();
+        await original.rpc.done.timeout(const Duration(seconds: 5));
+        host.stallDescribe = false;
+      }
+      await next.timeout(_guard);
+      if (parked) expect(phaseAtKick, HostLinkPhase.reconnecting);
+      expect(await client.listSessions().timeout(_guard), isEmpty);
+      expect(link.currentClient, same(client));
+      expect(carrier.session!.transport, 'p2p');
+      expect(network.clients.first.closed, isTrue);
+      expect(host.handshakes, hasLength(2));
+      final mobile = carrier.session!;
+      expect(mobile.cellularRoute, isTrue);
+      expect(await backend.probe(client).timeout(_guard), isTrue);
+      expect(carrier.session, same(mobile));
+      final watching = Completer<void>();
+      host.onOpen = (observer) {
+        if (observer.endpoint == 'workspaceFiles/changes' && !watching.isCompleted) watching.complete();
+      };
+      final changes = client.mux.open('workspaceFiles/changes', {'workspaceFileScopeId': 's', 'path': 'ui.json'});
+      final subscription = changes.items.listen((_) {}, onError: (_) {});
+      await watching.future.timeout(_guard);
+
+      // A healthy cellular data channel can still be billed after Wi-Fi
+      // returns. Two overlapping network and resume probes must migrate once.
+      final onWifi = client.mux.generations.firstWhere((generation) => generation.number > 2);
+      route = RemoteNetworkRoute.local;
+      network.stats = pairStats('host', '192.168.1.20', 'host', '192.168.1.30');
+      if (parked) {
+        // A WebView or a backup confirmation may hold the old session even
+        // if all transport-level operations are currently idle.
+        busy = true;
+        expect(await backend.probe(client).timeout(_guard), isTrue);
+        expect(busyChecks, greaterThan(0));
+        expect(carrier.session, same(mobile));
+        busy = false;
+      }
+      link.kick();
+      await backend.probe(client).timeout(_guard);
+      await onWifi.timeout(_guard);
+      await subscription.cancel();
+      expect(await client.listSessions().timeout(_guard), isEmpty);
+      expect(link.currentClient, same(client));
+      expect(carrier.session!.transport, 'lan');
+      expect(carrier.session!.cellularRoute, isFalse);
+      expect(host.handshakes, hasLength(3));
+      expect(server.protocolErrors, isEmpty);
+    });
+  }
 
   for (final attach in [false, true]) {
     final mode = attach ? 'relay.attach' : 'control relay';

@@ -1,4 +1,7 @@
 {
+  "agentCancelUnknown": "El host no confirmó la detención. Comprueba si la respuesta sigue en curso.",
+  "agentCancelReadOnly": "Este turno es de solo lectura. Detenlo en el dispositivo donde se inició.",
+  "agentCancelFailed": "El host no pudo detener este turno.",
   "agentSendSteer": "Redirigiendo",
   "agentQueued": "En cola",
   "agentCompactedTokens": "Compactado: {before} → {after} tokens",

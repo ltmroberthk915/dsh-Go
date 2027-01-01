@@ -11,13 +11,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/agent_backend_state.dart';
 import '../../common/app_sheet.dart';
-import '../../common/empty_view.dart';
 import '../../common/sheet_title_bar.dart';
 import '../../common/status_dot.dart';
 import '../../session/agent_session_rename.dart' show agentSessionAliasesProvider;
 import '../../settings/settings_widgets.dart' show SettingsTile;
 import '../../shell/drawer/agent_session_list.dart';
-import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
 
 /// The history of the agent on screen, [label] its name. [onPicked] runs once a
@@ -49,22 +47,13 @@ class AgentHistorySheet extends ConsumerStatefulWidget {
   ConsumerState<AgentHistorySheet> createState() => _AgentHistorySheetState();
 }
 
-class _AgentHistorySheetState extends ConsumerState<AgentHistorySheet> {
-  @override
-  void initState() {
-    super.initState();
-    // What is kept shows at once; the Host's list comes in behind it.
-    final sessions = ref.read(agentSessionsProvider(null).notifier);
-    scheduleMicrotask(() {
-      if (mounted) sessions.refreshIfStale();
-    });
-  }
-
+class _AgentHistorySheetState extends AgentHistoryState<AgentHistorySheet> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final colors = DshColors.of(context);
-    final list = ref.watch(agentSessionsProvider(null));
+    final list = watchHistory(null);
+    final sessions = ref.read(agentSessionsProvider(null).notifier);
     final rows = ref.watch(agentSessionRowsProvider(null));
     final aliases = ref.watch(agentSessionAliasesProvider);
     final Widget body;
@@ -83,23 +72,17 @@ class _AgentHistorySheetState extends ConsumerState<AgentHistorySheet> {
                   final detail => detail,
                 },
                 value: row.running ? const StatusDot(tone: StatusTone.busy, size: 7) : null,
-                onTap: () => widget.onPick(row.session),
+                onTap: sessions.canRefresh ? () => widget.onPick(row.session) : null,
               ),
           ],
         ),
       );
-    } else if (!list.loaded && !list.failed) {
+    } else if ((!list.loaded || list.refreshing) && !list.failed) {
       body = const AgentSessionSkeleton(shrinkWrap: true);
     } else if (list.failed) {
       body = Padding(
         padding: const EdgeInsets.only(bottom: 16),
-        child: EmptyView(
-          compact: true,
-          icon: AppIcons.offline,
-          title: l10n.agentBackendHistoryFailed,
-          actionLabel: l10n.commonRetry,
-          onAction: () => unawaited(ref.read(agentSessionsProvider(null).notifier).refresh()),
-        ),
+        child: AgentHistoryFailure(sessions: sessions, retained: false),
       );
     } else {
       body = Padding(
@@ -120,6 +103,7 @@ class _AgentHistorySheetState extends ConsumerState<AgentHistorySheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SheetTitleBar(l10n.agentBackendHistoryTitle(widget.label)),
+            if (rows.isNotEmpty && list.failed) AgentHistoryFailure(sessions: sessions, retained: list.loaded),
             Flexible(child: body),
           ],
         ),

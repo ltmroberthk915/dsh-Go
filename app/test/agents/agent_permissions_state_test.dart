@@ -38,7 +38,11 @@ class _AgentSocket extends StreamView<dynamic> implements WebSocket {
     host.requests.add(req);
     final op = req['op'];
     if (op == 'link') {
-      push({'id': req['id'], 'ok': false, 'error': {'code': 'unknown-op', 'message': 'no links'}});
+      push({
+        'id': req['id'],
+        'ok': false,
+        'error': {'code': 'unknown-op', 'message': 'no links'},
+      });
       return;
     }
     final handler = host.handlers[op];
@@ -93,19 +97,13 @@ class _StaticAsleepChat extends AgentChatController {
   String? pickedPending;
 
   @override
-  AgentChatView build() => AgentChatView(
-    backendId: 'claude',
-    saved: (sessionId: 's-sleep', cwd: '/work', title: 'Asleep'),
-  );
+  AgentChatView build() =>
+      AgentChatView(backendId: 'claude', saved: (sessionId: 's-sleep', cwd: '/work', title: 'Asleep'));
 
   @override
   void setPendingMode(String? mode) {
     pickedPending = mode;
-    state = AgentChatView(
-      backendId: 'claude',
-      saved: state.saved,
-      pendingMode: mode,
-    );
+    state = AgentChatView(backendId: 'claude', saved: state.saved, pendingMode: mode);
   }
 }
 
@@ -136,6 +134,74 @@ Map<String, Object?> _attachment(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('remote Codex keeps short pauses, releases long idle subscriptions and never wakes an old chat', (
+    tester,
+  ) async {
+    const host = HostRef.relay('codex-pause');
+    SharedPreferences.setMockInitialValues({'agent_session.relay.codex-pause.codex': 'codex/s1'});
+    final server = _FakeAgentServer();
+    server.handlers['attach'] = (req, socket) =>
+        socket.push({'id': req['id'], 'ok': true, 'result': _attachment('codex', 's1')});
+    final client = server.client();
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        agentBackendChoiceProvider.overrideWith(() => _FixedChoice('codex')),
+        agentTranscriptCacheProvider.overrideWithValue(AgentTranscriptCache(root: () => Future.error('memory-only'))),
+        activeConnectionProvider.overrideWithValue(
+          AsyncData<HostConnection?>(HostConnection(client: client, isLocal: false, kind: host.kind, hostId: host.id)),
+        ),
+      ],
+    );
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.resumed);
+    final sub = container.listen(agentChatProvider, (_, _) {});
+    Future<void> pause(Duration duration) async {
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.paused);
+      await tester.pump(duration);
+    }
+
+    Future<void> resume() async {
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+
+    int calls(String op) => server.requests.where((r) => r['op'] == op).length;
+    try {
+      await tester.pump();
+      expect(container.read(agentChatProvider).session?.key, 'codex/s1');
+      await pause(const Duration(minutes: 4));
+      await resume();
+      await tester.pump(const Duration(minutes: 2));
+      expect(calls('detach'), 0);
+      expect(calls('attach'), 1);
+
+      await pause(const Duration(minutes: 6));
+      expect(calls('detach'), 1);
+      await resume();
+      expect(calls('attach'), 2);
+
+      await pause(const Duration(seconds: 1));
+      await container.read(agentChatProvider.notifier).newChat();
+      await tester.pump(const Duration(minutes: 6));
+      await resume();
+      expect(calls('detach'), 2);
+      expect(calls('attach'), 2);
+      expect(calls('open'), 0);
+      expect(calls('submit'), 0);
+    } finally {
+      sub.close();
+      container.dispose();
+      await client.close();
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+  });
 
   test('mode helpers cover dsh, codex, advertised modes, and bypass detection', () {
     expect(agentKnownModes('dsh').map((m) => m.id), ['default', 'bypassPermissions']);
@@ -292,7 +358,15 @@ void main() {
     addTearDown(() => cache.flush().then((_) => tempDir.delete(recursive: true)));
     cache.write('ssh.pc-asleep', 'claude/s-old', [
       {'type': 'session.ready', 'permissionMode': 'default'},
-      {'type': 'user.message', 'id': 'u1', 'seq': 1, 'time': 1, 'source': 'user', 'text': 'hello', 'blocks': <Object?>[]},
+      {
+        'type': 'user.message',
+        'id': 'u1',
+        'seq': 1,
+        'time': 1,
+        'source': 'user',
+        'text': 'hello',
+        'blocks': <Object?>[],
+      },
     ]);
 
     final server = _FakeAgentServer();
@@ -312,7 +386,11 @@ void main() {
         syntheticBypass: req['mode'] == 'bypassPermissions',
       ),
     });
-    server.handlers['submit'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': {'accepted': true}});
+    server.handlers['submit'] = (req, s) => s.push({
+      'id': req['id'],
+      'ok': true,
+      'result': {'accepted': true},
+    });
 
     final client = server.client();
     addTearDown(client.close);
@@ -386,13 +464,14 @@ void main() {
       'error': {'code': 'not-live', 'message': 'session closed'},
     });
     // Older Host ignores `req['mode']` and returns default.
-    server.handlers['open'] = (req, s) => s.push({
+    server.handlers['open'] = (req, s) =>
+        s.push({'id': req['id'], 'ok': true, 'result': _attachment('claude', 's-old2', mode: 'default')});
+    server.handlers['mode'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': <String, Object?>{}});
+    server.handlers['submit'] = (req, s) => s.push({
       'id': req['id'],
       'ok': true,
-      'result': _attachment('claude', 's-old2', mode: 'default'),
+      'result': {'accepted': true},
     });
-    server.handlers['mode'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': <String, Object?>{}});
-    server.handlers['submit'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': {'accepted': true}});
 
     final client = server.client();
     addTearDown(client.close);
@@ -501,7 +580,11 @@ void main() {
           {'type': 'session.title', 'title': 'Review'},
         ],
       });
-      s.push({'id': req['id'], 'ok': true, 'result': {'accepted': true}});
+      s.push({
+        'id': req['id'],
+        'ok': true,
+        'result': {'accepted': true},
+      });
     };
     final client = server.client();
     addTearDown(client.close);
@@ -533,133 +616,146 @@ void main() {
     expect(replies, ['Screen summary']);
   });
 
-  test('create passes default mode, setMode surfaces errors, and allowForSession switches to bypass with fallback', () async {
-    const host = HostRef.ssh('pc-live');
-    final tempDir = await Directory.systemTemp.createTemp('agent_perm_live_');
-    addTearDown(() => tempDir.delete(recursive: true));
+  test(
+    'create passes default mode, setMode surfaces errors, and allowForSession switches to bypass with fallback',
+    () async {
+      const host = HostRef.ssh('pc-live');
+      final tempDir = await Directory.systemTemp.createTemp('agent_perm_live_');
+      addTearDown(() => tempDir.delete(recursive: true));
 
-    SharedPreferences.setMockInitialValues({
-      'agent_defaults.ssh.pc-live.claude': jsonEncode({'mode': 'acceptEdits'}),
-    });
+      SharedPreferences.setMockInitialValues({
+        'agent_defaults.ssh.pc-live.claude': jsonEncode({'mode': 'acceptEdits'}),
+      });
 
-    final server = _FakeAgentServer();
-    server.handlers['open'] = (req, s) => s.push({
-      'id': req['id'],
-      'ok': true,
-      'result': _attachment('claude', 's1', mode: (req['mode'] as String?) ?? 'default'),
-    });
-    server.handlers['submit'] = (req, s) => s.push({'id': req['id'], 'ok': true, 'result': {'accepted': true}});
-
-    var failNextMode = false;
-    var settleOnBypass = true;
-    server.handlers['mode'] = (req, s) {
-      if (failNextMode) {
-        s.push({'id': req['id'], 'ok': false, 'error': {'code': 'failed', 'message': 'root check refused'}});
-        return;
-      }
-      final mode = req['mode']! as String;
-      if (mode == 'bypassPermissions' && settleOnBypass) {
-        s.push({
-          'op': 'events',
-          'key': 'claude/s1',
-          'events': [
-            {'type': 'permission.settled', 'requestId': 'p-new', 'outcome': 'allowed-once'},
-          ],
-        });
-      }
-      s.push({
+      final server = _FakeAgentServer();
+      server.handlers['open'] = (req, s) => s.push({
         'id': req['id'],
         'ok': true,
-        'result': settleOnBypass
-            ? {'mode': mode, if (mode == 'bypassPermissions') 'synthetic': true}
-            : <String, Object?>{},
+        'result': _attachment('claude', 's1', mode: (req['mode'] as String?) ?? 'default'),
       });
-    };
+      server.handlers['submit'] = (req, s) => s.push({
+        'id': req['id'],
+        'ok': true,
+        'result': {'accepted': true},
+      });
 
-    final client = server.client();
-    addTearDown(client.close);
-
-    final container = ProviderContainer(
-      overrides: [
-        activeHostProvider.overrideWith(() => _FixedHost(host)),
-        agentBackendChoiceProvider.overrideWith(() => _FixedChoice('claude')),
-        agentTranscriptCacheProvider.overrideWithValue(AgentTranscriptCache(root: () async => tempDir)),
-        activeConnectionProvider.overrideWithValue(
-          AsyncData<HostConnection?>(HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: 'pc-live')),
-        ),
-      ],
-    );
-    addTearDown(container.dispose);
-
-    final sub = container.listen(agentChatProvider, (_, _) {});
-    addTearDown(sub.close);
-    await Future<void>.delayed(const Duration(milliseconds: 30));
-
-    // New chat passes saved default mode in `open`.
-    expect(await container.read(agentChatProvider.notifier).send('hi'), isTrue);
-    final openReq = server.requests.singleWhere((r) => r['op'] == 'open');
-    expect((openReq['target'] as Map)['kind'], 'create');
-    expect(openReq['mode'], 'acceptEdits');
-    expect(container.read(agentChatProvider).mode, 'acceptEdits');
-
-    // setMode failure surfaces user-facing error string and sets state.error without mutating mode.
-    failNextMode = true;
-    final err = await container.read(agentChatProvider.notifier).setMode('plan');
-    expect(err, 'root check refused');
-    expect(container.read(agentChatProvider).error, 'root check refused');
-    expect(container.read(agentChatProvider).mode, 'acceptEdits');
-    failNextMode = false;
-
-    // Push a parked permission request, then call allowForSession on an updated Host (auto-settles).
-    server.lastSocket!.push({
-      'op': 'events',
-      'key': 'claude/s1',
-      'events': [
-        {
-          'type': 'permission.request',
-          'request': {
-            'requestId': 'p-new',
-            'toolName': 'Bash',
-            'options': [
-              {'id': 'o1', 'kind': 'allow-once', 'label': 'Allow once'},
-              {'id': 'o2', 'kind': 'reject', 'label': 'Reject'},
+      var failNextMode = false;
+      var settleOnBypass = true;
+      server.handlers['mode'] = (req, s) {
+        if (failNextMode) {
+          s.push({
+            'id': req['id'],
+            'ok': false,
+            'error': {'code': 'failed', 'message': 'root check refused'},
+          });
+          return;
+        }
+        final mode = req['mode']! as String;
+        if (mode == 'bypassPermissions' && settleOnBypass) {
+          s.push({
+            'op': 'events',
+            'key': 'claude/s1',
+            'events': [
+              {'type': 'permission.settled', 'requestId': 'p-new', 'outcome': 'allowed-once'},
             ],
-          },
-        },
-      ],
-    });
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    final reqNew = container.read(agentChatProvider).approvals.single;
-    expect(await container.read(agentChatProvider.notifier).allowForSession(reqNew), isNull);
-    expect(
-      (container.read(agentChatProvider).mode, container.read(agentChatProvider).syntheticBypass),
-      ('bypassPermissions', true),
-    );
-    expect(server.requests.where((r) => r['op'] == 'permission'), isEmpty);
+          });
+        }
+        s.push({
+          'id': req['id'],
+          'ok': true,
+          'result': settleOnBypass
+              ? {'mode': mode, if (mode == 'bypassPermissions') 'synthetic': true}
+              : <String, Object?>{},
+        });
+      };
 
-    // Older Host: setMode returns `{}` without settling -> allowForSession falls back to allow-once.
-    settleOnBypass = false;
-    server.lastSocket!.push({
-      'op': 'events',
-      'key': 'claude/s1',
-      'events': [
-        {
-          'type': 'permission.request',
-          'request': {
-            'requestId': 'p-old',
-            'toolName': 'Bash',
-            'options': [
-              {'id': 'o-once', 'kind': 'allow-once', 'label': 'Allow once'},
-            ],
+      final client = server.client();
+      addTearDown(client.close);
+
+      final container = ProviderContainer(
+        overrides: [
+          activeHostProvider.overrideWith(() => _FixedHost(host)),
+          agentBackendChoiceProvider.overrideWith(() => _FixedChoice('claude')),
+          agentTranscriptCacheProvider.overrideWithValue(AgentTranscriptCache(root: () async => tempDir)),
+          activeConnectionProvider.overrideWithValue(
+            AsyncData<HostConnection?>(
+              HostConnection(client: client, isLocal: false, kind: HostKind.ssh, hostId: 'pc-live'),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final sub = container.listen(agentChatProvider, (_, _) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // New chat passes saved default mode in `open`.
+      expect(await container.read(agentChatProvider.notifier).send('hi'), isTrue);
+      final openReq = server.requests.singleWhere((r) => r['op'] == 'open');
+      expect((openReq['target'] as Map)['kind'], 'create');
+      expect(openReq['mode'], 'acceptEdits');
+      expect(container.read(agentChatProvider).mode, 'acceptEdits');
+
+      // setMode failure surfaces user-facing error string and sets state.error without mutating mode.
+      failNextMode = true;
+      final err = await container.read(agentChatProvider.notifier).setMode('plan');
+      expect(err, 'root check refused');
+      expect(container.read(agentChatProvider).error, 'root check refused');
+      expect(container.read(agentChatProvider).mode, 'acceptEdits');
+      failNextMode = false;
+
+      // Push a parked permission request, then call allowForSession on an updated Host (auto-settles).
+      server.lastSocket!.push({
+        'op': 'events',
+        'key': 'claude/s1',
+        'events': [
+          {
+            'type': 'permission.request',
+            'request': {
+              'requestId': 'p-new',
+              'toolName': 'Bash',
+              'options': [
+                {'id': 'o1', 'kind': 'allow-once', 'label': 'Allow once'},
+                {'id': 'o2', 'kind': 'reject', 'label': 'Reject'},
+              ],
+            },
           },
-        },
-      ],
-    });
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    final reqOld = container.read(agentChatProvider).approvals.single;
-    expect(await container.read(agentChatProvider.notifier).allowForSession(reqOld), isNull);
-    final permReqs = server.requests.where((r) => r['op'] == 'permission').toList();
-    expect(permReqs, hasLength(1));
-    expect((permReqs.single['requestId'], (permReqs.single['decision'] as Map)['kind']), ('p-old', 'allow-once'));
-  });
+        ],
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final reqNew = container.read(agentChatProvider).approvals.single;
+      expect(await container.read(agentChatProvider.notifier).allowForSession(reqNew), isNull);
+      expect(
+        (container.read(agentChatProvider).mode, container.read(agentChatProvider).syntheticBypass),
+        ('bypassPermissions', true),
+      );
+      expect(server.requests.where((r) => r['op'] == 'permission'), isEmpty);
+
+      // Older Host: setMode returns `{}` without settling -> allowForSession falls back to allow-once.
+      settleOnBypass = false;
+      server.lastSocket!.push({
+        'op': 'events',
+        'key': 'claude/s1',
+        'events': [
+          {
+            'type': 'permission.request',
+            'request': {
+              'requestId': 'p-old',
+              'toolName': 'Bash',
+              'options': [
+                {'id': 'o-once', 'kind': 'allow-once', 'label': 'Allow once'},
+              ],
+            },
+          },
+        ],
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final reqOld = container.read(agentChatProvider).approvals.single;
+      expect(await container.read(agentChatProvider.notifier).allowForSession(reqOld), isNull);
+      final permReqs = server.requests.where((r) => r['op'] == 'permission').toList();
+      expect(permReqs, hasLength(1));
+      expect((permReqs.single['requestId'], (permReqs.single['decision'] as Map)['kind']), ('p-old', 'allow-once'));
+    },
+  );
 }

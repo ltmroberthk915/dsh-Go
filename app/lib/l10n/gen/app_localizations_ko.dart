@@ -2770,6 +2770,15 @@ class L10nKo extends L10n {
   String get channelModelOutputType => '출력 유형';
 
   @override
+  String get agentCancelUnknown => '호스트가 중지 요청을 확인하지 않았습니다. 답변이 계속 생성되는지 확인하세요.';
+
+  @override
+  String get agentCancelReadOnly => '이 대화는 여기서 읽기 전용입니다. 시작한 기기에서 중지하세요.';
+
+  @override
+  String get agentCancelFailed => '호스트가 이번 응답을 중지하지 못했습니다.';
+
+  @override
   String get agentSendSteer => '개입 중';
 
   @override

@@ -289,6 +289,10 @@ final liveActivityBridgeProvider = Provider<void>((ref) {
     }, fireImmediately: true);
     return;
   }
+  if (os == 'android') {
+    _listenAndroidLive(ref);
+    return;
+  }
   // Only OH owns an ordinary fallback here. Android keeps its original
   // native live-activity lifecycle and receives no extra disposal message.
   if (os == 'ohos') {
@@ -306,6 +310,47 @@ final liveActivityBridgeProvider = Provider<void>((ref) {
     unawaited(ref.read(notifyChannelProvider).live(next));
   }, fireImmediately: true);
 });
+
+// Remote status can alternate between running and idle for very short
+// operations. The native result hold keeps each timer on screen even after
+// the work ends. Only publish a new remote clock once the run persists.
+void _listenAndroidLive(Ref ref) {
+  const minimumRun = Duration(seconds: 5);
+  Timer? pending;
+  LivePush? sent;
+  void send(LivePush push) {
+    if (sent == push) return;
+    sent = push;
+    unawaited(ref.read(notifyChannelProvider).live(push));
+  }
+
+  ref.onDispose(() => pending?.cancel());
+  ref.listen<LivePush>(livePushProvider, (_, next) {
+    pending?.cancel();
+    pending = null;
+    if (next.activity case LiveActivity(kind: LiveKind.running, target: final target?, since: final since?)
+        when next.enabled && next.forceRefresh != true) {
+      final elapsed = ref.read(petClockProvider)().difference(since);
+      if (!target.host.isLocal && !target.host.isThisComputer && !elapsed.isNegative && elapsed < minimumRun) {
+        // Keep settings current and retire any previous target's actions.
+        // A change of title or mood does not restart the five-second wait.
+        send(
+          LivePush(
+            enabled: true,
+            packId: next.packId,
+            accentArgb: next.accentArgb,
+            locale: next.locale,
+            canStop: false,
+            hasActiveRuns: false,
+          ),
+        );
+        pending = Timer(minimumRun - elapsed, () => send(next));
+        return;
+      }
+    }
+    send(next);
+  }, fireImmediately: true);
+}
 
 /// One push at a time, in order: the still for an older state, slow to draw,
 /// can't land on a newer one. Each picture crosses the channel once.

@@ -2891,6 +2891,15 @@ class L10nEs extends L10n {
   String get channelModelOutputType => 'Tipo de salida';
 
   @override
+  String get agentCancelUnknown => 'El host no confirmó la detención. Comprueba si la respuesta sigue en curso.';
+
+  @override
+  String get agentCancelReadOnly => 'Este turno es de solo lectura. Detenlo en el dispositivo donde se inició.';
+
+  @override
+  String get agentCancelFailed => 'El host no pudo detener este turno.';
+
+  @override
   String get agentSendSteer => 'Redirigiendo';
 
   @override

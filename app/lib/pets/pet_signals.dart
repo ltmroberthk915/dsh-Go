@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../feel/feel.dart';
 import '../notify/chat_alerts.dart';
 import '../performance/performance_state.dart';
+import '../remote/mobile_session_snapshot.dart';
 import '../state/bots_state.dart' show dsBotSessionFilterProvider;
 import '../state/chat_state.dart';
 import '../state/connection_state.dart';
@@ -400,7 +401,7 @@ class _HostRuns {
     _statusDuringList.clear();
     _infoDuringList.clear();
     try {
-      final list = await client.listSessions();
+      final list = await MobileSessionSnapshot.read(client);
       if (_disposed || readyEpoch != _readyEpoch) return;
       // Merge the snapshot only for fields untouched by newer stream edges.
       // Tombstones stay in the sets until this request finishes, so a removal
@@ -674,7 +675,8 @@ class _HostPending {
     if (_disposed || _listing) return;
     _listing = true;
     try {
-      for (final s in await client.listSessions()) {
+      MobileSessionSnapshot.request(client);
+      for (final s in await client.sessionSnapshot()) {
         if (_disposed) return;
         _info[s.sessionId] = _lineage(s);
       }

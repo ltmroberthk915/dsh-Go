@@ -40,6 +40,17 @@ class PerformanceRulesTest {
         assertEquals(listOf(4_000_000L), high.copy(cpuMaxKhz = listOf(4_000_000)).toMap()["cpuMaxKhz"])
     }
 
+    @Test fun earlyLaunchDefersRemoteOrUnknownHostToRootGate() {
+        assertTrue(PerformancePolicy.localLaunch(true, null))
+        assertTrue(PerformancePolicy.localLaunch(true, """{"kind":"local","id":"local"}"""))
+        for (kind in listOf("relay", "ssh", "computer")) {
+            val host = """{"kind":"$kind","id":"desktop"}"""
+            assertFalse(PerformancePolicy.localLaunch(true, host))
+            assertTrue(PerformancePolicy.localLaunch(false, host))
+        }
+        assertFalse(PerformancePolicy.localLaunch(true, "{"))
+    }
+
     @Test fun everyTierAndModeHasTheDocumentedStartupDefault() {
         for (tier in DeviceTier.entries) {
             assertEquals(tier != DeviceTier.LOW, PerformanceRules.autoStart(tier, "auto", null))

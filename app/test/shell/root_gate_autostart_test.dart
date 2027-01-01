@@ -1,6 +1,8 @@
 import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
+import 'package:dsh_app/state/android_features.dart';
+import 'package:dsh_app/state/engine_control.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/ui/onboarding/runtime_setup_page.dart';
@@ -50,6 +52,7 @@ void main() {
         home: const RootGate(home: Scaffold(body: Text('home'))),
         brightness: Brightness.light,
         overrides: [
+          operatingSystemProvider.overrideWithValue('android'),
           localRuntimeProvider.overrideWith(() => runtime),
           localRuntimeLogsProvider.overrideWith(() => logs),
           settingsProvider.overrideWith(
@@ -95,7 +98,8 @@ void main() {
       expect(runtime.starts, expected ? ['start'] : isEmpty);
       if (restore && !expected) {
         container.read(activeHostProvider.notifier).select(HostRef.local);
-        await container.read(localRuntimeProvider.notifier).start();
+        // The Android default defers until 本机. An explicit opt-out stays off.
+        if (!start) await container.read(localRuntimeProvider.notifier).start();
         await tester.pump();
         expect(runtime.starts, ['start']);
       }
@@ -114,6 +118,31 @@ void main() {
   testWidgets('auto start disabled does not start', (tester) async {
     final runtime = await pump(tester, autoStart: false);
     expect(runtime.starts, isEmpty);
+  });
+
+  testWidgets('Android restores remote without booting local until first local selection', (tester) async {
+    const remote = HostRef.relay('paired');
+    SharedPreferences.setMockInitialValues({ActiveHostController.prefsKey: remote.encode()});
+    final runtime = await pump(tester, explicit: false);
+    final scope = ProviderScope.containerOf(tester.element(find.byType(RootGate)));
+    final host = scope.read(activeHostProvider.notifier);
+    await host.ready;
+    expect(scope.read(localAutoStartProvider), isFalse);
+    expect(runtime.starts, isEmpty);
+    host.select(HostRef.local);
+    await tester.pump();
+    expect(scope.read(localAutoStartProvider), isTrue);
+    expect(runtime.starts, ['start']);
+    host.select(remote);
+    host.select(HostRef.local);
+    await tester.pump();
+    expect(runtime.starts, ['start']);
+  });
+
+  testWidgets('explicit auto start is respected on Android with a remote host', (tester) async {
+    SharedPreferences.setMockInitialValues({ActiveHostController.prefsKey: const HostRef.relay('paired').encode()});
+    final runtime = await pump(tester);
+    expect(runtime.starts, ['start']);
   });
 
   testWidgets('two strikes with auto safe disabled waits', (tester) async {
@@ -175,10 +204,7 @@ void main() {
           ),
         ),
         brightness: Brightness.light,
-        overrides: [
-          localRuntimeProvider.overrideWith(() => runtime),
-          settingsProvider.overrideWith(() => settings),
-        ],
+        overrides: [localRuntimeProvider.overrideWith(() => runtime), settingsProvider.overrideWith(() => settings)],
       ),
     );
     await tester.pump();

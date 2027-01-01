@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
+import '../../state/workspace_sessions.dart';
 import '../../state/workspaces_state.dart';
 import '../common/feature_tile.dart';
 import '../common/list_page_row.dart';
@@ -39,6 +40,7 @@ class _WorkspacesPageState extends ConsumerState<WorkspacesPage> {
     final byFolder = _byFolder && state.workspaces.length > 1;
     final sections = ref.watch(byFolder ? workspaceSectionsProvider : visibleWorkspaceSectionsProvider);
     final counts = ref.watch(workspaceCountsProvider);
+    final pending = ref.watch(workspaceSessionsProvider)?.missing;
     final local = ref.watch(activeConnectionProvider.select((c) => c.value?.isLocal ?? true));
 
     void add() => addWorkspace(context);
@@ -75,7 +77,10 @@ class _WorkspacesPageState extends ConsumerState<WorkspacesPage> {
             icon: AppIcons.workspace,
             title: workspaceTitle(w),
             subtitle: displayPath(w.path, local: local),
-            meta: conversationCountLabel(counts[w.workspaceId] ?? 0),
+            meta: counts[w.workspaceId] == null
+                ? null
+                : '${pending?.containsKey(w.workspaceId) == true ? "≤" : ""}${conversationCountLabel(counts[w.workspaceId]!)}',
+
             onTap: () => showWorkspaceActions(
               context,
               w,

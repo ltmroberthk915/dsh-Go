@@ -9,6 +9,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -19,8 +20,10 @@ import '../protocol/messages.dart' show binaryUploadChunkBytes, binaryUploadMeth
 import '../state.dart';
 import '../transport/transport.dart';
 import '../util/bytes.dart';
+import 'catalogue_deadline.dart';
 
 part 'remote_endpoints.dart';
+part 'session_catalogue.dart';
 part 'workspace_download.dart';
 
 /// Omit binary results from diagnostics, including base64 on older Hosts.
@@ -65,6 +68,7 @@ class RemoteHostSession {
     this.hasDsh = true,
     this.gatewayId,
     this.transport = 'relay',
+    this.cellularRoute = false,
     this.networkDiagnostics,
     this.inspectNetwork,
   });
@@ -87,6 +91,9 @@ class RemoteHostSession {
   final String? gatewayId;
   final String transport;
 
+  /// The network hint at negotiation time, independent of the path ICE chose.
+  final bool cellularRoute;
+
   /// Initial payload-free snapshot; [inspectNetwork] refreshes native stats
   /// on demand without sending a health probe or starting a polling timer.
   final RemoteNetworkDiagnostics? networkDiagnostics;
@@ -97,6 +104,7 @@ class RemoteHostSession {
 
   // Generic transfer support is not evidence of file receipt support.
   bool _hasIssuedReceipt = false;
+  int _activeTransfers = 0;
 
   bool get supportsAsyncCompaction => capabilities.contains('remote.compaction.async.v1');
   bool get supportsTransfer => capabilities.contains('harness.remote.transfer.v1');
@@ -133,7 +141,7 @@ class RemoteTunnelCarrier extends DshCarrier
   RemoteTunnelCarrier({
     required this.hostId,
     required RemoteSessionOpener open,
-    this.callTimeout = const Duration(seconds: 65),
+    this.callTimeout = CatalogueDeadline.defaultCallTimeout,
     Duration? streamControlTimeout,
     this.healthInterval = const Duration(seconds: 25),
     this.healthTimeout = const Duration(seconds: 10),
@@ -167,6 +175,8 @@ class RemoteTunnelCarrier extends DshCarrier
 
   RemoteHostSession? _session;
   Future<RemoteHostSession>? _opening;
+  Completer<void>? _resume;
+  int _activeCalls = 0;
   Timer? _health;
   bool _closed = false;
   RemoteFailure? _lastFailure;
@@ -311,8 +321,65 @@ class RemoteTunnelCarrier extends DshCarrier
   // ---------------------------------------------------------------------------
   // Session management
 
+  /// Only observers with an existing recovery path can give up their streams.
+  /// Terminal leases, voice, jobs in progress and unknown streams stay online.
+  static const _parkable = {
+    hostEventsEndpoint,
+    'session/control',
+    'session/follow',
+    'sessionAutoResume/watch',
+    'workspace/follow',
+    // watchWorkspace reopens this read-only stream on every ready.
+    'workspaceFiles/changes',
+    'job/list',
+    agentBackendsWatchEndpoint,
+  };
+
+  bool get isSuspended => _resume != null;
+
+  /// Re-negotiate on the new route without clearing a terminal refusal.
+  /// The read-only bot feed can recover immediately but must not be parked
+  /// for an entire background period (it delivers notifications).
+  bool reselectRouteIfIdle() => _retireIfIdle(park: false);
+
+  /// The app checks for idle work and background preferences first. Release
+  /// the data and control sockets without retiring the client or its owner.
+  bool suspendIfIdle() => _retireIfIdle(park: true);
+
+  bool _retireIfIdle({required bool park}) {
+    final live = _session;
+    final mux = _mux;
+    if (_closed ||
+        isSuspended ||
+        live == null ||
+        live.isClosed ||
+        mux == null ||
+        mux.generation == null ||
+        _activeCalls != 0 ||
+        live._activeTransfers != 0 ||
+        live.rpc.hasPendingCalls ||
+        mux.pendingRequests.isNotEmpty ||
+        !mux.activeStreamEndpoints.every((s) => _parkable.contains(s) || !park && s == 'dsBot/feed')) {
+      return false;
+    }
+    if (park) _resume = Completer<void>();
+    // The next openLink waits for resume only when parked.
+    mux.reconnect();
+    return true;
+  }
+
+  /// Wake the original mux on the current network. Its normal handshake
+  /// rechecks the device descriptor and pin before publishing a generation.
+  void resume() {
+    final pending = _resume;
+    if (pending == null) return;
+    _resume = null;
+    pending.complete();
+  }
+
   Future<RemoteHostSession> _ensureSession() {
     if (_closed) return Future.error(const DshClosedException('remote carrier closed'));
+    if (isSuspended) return Future.error(const DshTransportException('remote carrier suspended'));
     final current = _session;
     if (current != null && !current.isClosed) return Future.value(current);
     return _opening ??= _openSession().whenComplete(() => _opening = null);
@@ -373,6 +440,7 @@ class RemoteTunnelCarrier extends DshCarrier
     final session = _session;
     if (session == null) return Future.value(true);
     session.rpc.channel.checkControlHealth();
+    if (session.isClosed) return Future.value(false);
     return session._probing ??= _check(session, timeout).whenComplete(() => session._probing = null);
   }
 
@@ -386,6 +454,7 @@ class RemoteTunnelCarrier extends DshCarrier
       );
     } on RemoteRpcException catch (error) {
       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
+      if (session.isClosed) return false; // rpc.done owns the transport's close reason.
       if (error.code == 'RATE_LIMITED') return true; // No RPC slot was available to send the probe.
       // A slow describe can time out despite other replies. Measure the
       // actual wait: the timer may itself be delayed on a busy isolate.
@@ -407,6 +476,7 @@ class RemoteTunnelCarrier extends DshCarrier
   /// the cause: signed in again, re-trusted the Host, or wants this device
   /// to take the connection back).
   void reconnect() {
+    if (isSuspended) return;
     _lastFailure = null;
     final mux = _mux;
     if (mux != null) {
@@ -434,11 +504,20 @@ class RemoteTunnelCarrier extends DshCarrier
 
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) =>
-      _call(endpoint, args, timeout: timeout);
+      _track(_call(endpoint, args, timeout: timeout));
 
   @override
   Future<RpcResult> callSessionList(SessionArchiveFilter archivedFilter) =>
-      _call('session/list', const {'_request': <String, Object?>{}}, archivedFilter: archivedFilter);
+      _track(_call('session/list', const {'_request': <String, Object?>{}}, archivedFilter: archivedFilter));
+
+  Future<RpcResult> _track(Future<RpcResult> call) async {
+    _activeCalls++;
+    try {
+      return await call;
+    } finally {
+      _activeCalls--;
+    }
+  }
 
   static Map<String, Object?> _request(String endpoint, Map<String, Object?> args) => {
     'endpoint': endpoint,
@@ -466,7 +545,21 @@ class RemoteTunnelCarrier extends DshCarrier
     if (archivedFilter != null && session.capabilities.contains(SessionArchiveFilter.capability)) {
       request['archivedFilter'] = archivedFilter.name;
     }
-    final privatePayload = speech || endpoint == 'fileUploads/upload' || endpoint == agentBackendsCallEndpoint;
+    final catalogue = _useCatalogue(session, endpoint, args) ? CatalogueDeadline(callTimeout, timeout) : null;
+    if (catalogue == null &&
+        session.transport == 'relay' &&
+        endpoint == 'session/list' &&
+        session.capabilities.contains('remote.session.list.compact.v1') &&
+        args.length == 1 &&
+        asMap(args['_request'])?.isEmpty == true) {
+      request['compactSessionList'] = true;
+    }
+    final privatePayload =
+        speech ||
+        endpoint == 'fileUploads/upload' ||
+        endpoint == agentBackendsCallEndpoint ||
+        endpoint == 'session/list' ||
+        endpoint == 'pluginManager/listBundles';
     _tracer?.call(DshTraceEntry('out', 'rpc', {'endpoint': endpoint, if (!privatePayload) 'args': args}));
     final isDsBotCall = endpoint == DsBotRpcTransport.callEndpoint;
     final forceTransfer = isDsBotCall && args['endpoint'] == 'state' && session.supportsTransfer;
@@ -497,7 +590,9 @@ class RemoteTunnelCarrier extends DshCarrier
           final budget = clock != null
               ? _remaining(timeout!, clock)
               : timeout ?? (speech ? _speechTimeout : callTimeout);
-          response = await session.rpc.call('harness.remote.call', request, timeout: budget);
+          response = catalogue != null
+              ? await _readCatalogue(session, request, catalogue)
+              : await session.rpc.call('harness.remote.call', request, timeout: budget);
         } on RemoteRpcException catch (error) {
           if (!error.isLocal && _dispatchRefusals.contains(error.code)) {
             return _foldRpcFailure(endpoint, error, direct: true);
@@ -508,7 +603,15 @@ class RemoteTunnelCarrier extends DshCarrier
               !_canReplay(endpoint, args)) {
             rethrow;
           }
-          response = await _callTransferred(session, endpoint, encoded ?? utf8.encode(jsonEncode(request)), timeout);
+          // A refused first page made no progress. A legacy transfer must
+          // consume the same original budget, never another full timeout.
+          response = await _callTransferred(
+            session,
+            endpoint,
+            encoded ?? utf8.encode(jsonEncode(request)),
+            catalogue?.initialTimeout ?? timeout,
+            clock: catalogue?.clock,
+          );
         }
       }
     } on RemoteRpcException catch (error) {
@@ -720,6 +823,7 @@ class RemoteTunnelCarrier extends DshCarrier
     final scope = <String, Object?>{'sessionId': sessionId, 'uploadId': uploadId};
     final binary = session.capabilities.contains('workspace.upload.binary.v1');
     var committed = false;
+    session._activeTransfers++;
     try {
       final opened = asMap(
         await _workspaceUploadCall(session, 'workspace.upload.open', {
@@ -797,6 +901,7 @@ class RemoteTunnelCarrier extends DshCarrier
       committed = true;
       return WorkspaceUploadedFile(name: finalName, path: './$finalName', bytes: totalBytes);
     } finally {
+      session._activeTransfers--;
       if (!committed) {
         // Even an open timeout can leave an allocation. Never reconnect or
         // replay a mutation; abort only this UUID on its original connection.
@@ -848,6 +953,9 @@ class RemoteTunnelCarrier extends DshCarrier
 
   @override
   Future<DshMuxLink> openLink(MuxOptions options) async {
+    // Only the mux waits. In particular, never queue a mutation for resume.
+    final pending = _resume;
+    if (pending != null) await pending.future;
     final session = await _ensureSession();
     return _TunnelLink(this, session);
   }
@@ -856,6 +964,8 @@ class RemoteTunnelCarrier extends DshCarrier
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _resume?.complete();
+    _resume = null;
     _health?.cancel();
     final session = _session;
     _session = null;
@@ -989,6 +1099,7 @@ class _TunnelLink implements MuxTransferLink {
       throw const DshProtocolException('Unnegotiated or ambiguous remote stream transfer');
     }
     _frameTransfers[streamId] = id;
+    _session._activeTransfers++;
     try {
       final bytes = asInt(descriptor['totalBytes']);
       final chunks = asInt(descriptor['totalChunks']);
@@ -1050,7 +1161,11 @@ class _TunnelLink implements MuxTransferLink {
       // in this stream's queue so subsequent frames still respect backpressure.
       if (_streams.contains(streamId)) _emitItem(streamId, frame);
     } finally {
-      await _releaseFrame(streamId);
+      try {
+        await _releaseFrame(streamId);
+      } finally {
+        _session._activeTransfers--;
+      }
     }
   }
 

@@ -1,4 +1,7 @@
 {
+  "agentCancelUnknown": "ホストから停止の確認がありません。応答が続いているか確認してください。",
+  "agentCancelReadOnly": "このターンは閲覧専用です。開始した端末で停止してください。",
+  "agentCancelFailed": "ホストはこのターンを停止できませんでした。",
   "agentSendSteer": "割り込み指示中",
   "agentQueued": "キュー待機中",
   "agentCompactedTokens": "圧縮済み：{before} → {after} tokens",

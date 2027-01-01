@@ -441,11 +441,17 @@ class AgentOption {
     this.group,
     this.groupName,
     this.efforts,
+    this.speedGroup,
+    this.speedLabel,
+    this.effortIds,
   });
 
   factory AgentOption.fromJson(Object? json) {
     final map = asMapOrEmpty(json);
     final id = asString(map['id']) ?? '';
+    final group = asString(map['speedGroup'])?.trim();
+    final speed = asString(map['speedLabel'])?.trim();
+    final grouped = group != null && group.isNotEmpty && speed != null && speed.isNotEmpty;
     return AgentOption(
       id: id,
       label: asString(map['label']) ?? id,
@@ -453,6 +459,9 @@ class AgentOption {
       group: asString(map['group']),
       groupName: asString(map['groupName']),
       efforts: asList(map['efforts'])?.map(AgentOption.fromJson).toList(growable: false),
+      speedGroup: grouped ? group : null,
+      speedLabel: grouped ? speed : null,
+      effortIds: asList(map['effortIds'])?.whereType<String>().toList(growable: false),
     );
   }
 
@@ -467,12 +476,22 @@ class AgentOption {
   /// Null on older hosts. An empty list explicitly means no reasoning control.
   final List<AgentOption>? efforts;
 
+  /// Optional presentation hints. The original option id remains the only value sent to the Host.
+  final String? speedGroup;
+  final String? speedLabel;
+
+  /// Null inherits the session's levels. An empty list offers none.
+  final List<String>? effortIds;
+
   Map<String, Object?> toJson() => {
     'id': id,
     'label': label,
     'description': ?description,
     'group': ?group,
     'groupName': ?groupName,
+    'speedGroup': ?speedGroup,
+    'speedLabel': ?speedLabel,
+    'effortIds': ?effortIds,
     'efforts': ?efforts?.map((e) => e.toJson()).toList(),
   };
 }
@@ -629,7 +648,13 @@ class AgentSessionCapabilities {
   final String? effort;
   final List<AgentOption> efforts;
 
-  List<AgentOption> effortsFor(String? id) => models.where((option) => option.id == id).firstOrNull?.efforts ?? efforts;
+  List<AgentOption> effortsFor(String? id) {
+    final option = models.where((option) => option.id == id).firstOrNull;
+    if (option?.efforts case final levels?) return levels;
+    final ids = option?.effortIds;
+    return ids == null ? efforts : efforts.where((level) => ids.contains(level.id)).toList(growable: false);
+  }
+
   final List<AgentCommand> commands;
   final bool compact;
   final bool init;
@@ -1185,6 +1210,13 @@ class AgentChannel {
     }),
   );
 
+  /// Name the existing Host item without resending its input. A WebSocket
+  /// reserves the top-level id for request correlation.
+  Future<AgentSubmitReceipt> queueAction(String key, String itemId, {required bool steer}) async =>
+      AgentSubmitReceipt.fromJson(
+        await request('queue-action', {'key': key, 'itemId': itemId, 'action': steer ? 'steer' : 'delete'}),
+      );
+
   /// Stops [turn] (the one this client saw running); a turn that has
   /// already ended is left alone. Throws when the Host could not confirm the
   /// cancellation; a confirmed one still ends with the turn's own `turn.end`.
@@ -1667,26 +1699,31 @@ extension AgentBackendsApi on DshClient {
   }
 
   Future<List<AgentSessionSummary>> agentBackendSessions(String backend, {String? cwd, String lang = 'zh'}) async {
+    final Object? result;
     if (carrier is! DshHttpCarrier) {
-      final result = asMapOrEmpty(
-        await _agentRemoteCall(this, {
-          'op': 'sessions',
-          'backend': backend,
-          'cwd': ?cwd,
-          'lang': lang,
-        }, const Duration(seconds: 45)),
+      result = await _agentRemoteCall(this, {
+        'op': 'sessions',
+        'backend': backend,
+        'cwd': ?cwd,
+        'lang': lang,
+      }, const Duration(seconds: 45));
+    } else {
+      const path = '$agentBackendsPath/sessions';
+      final response = await (await _agentConnection()).get(
+        path,
+        query: {'backend': backend, 'cwd': ?cwd, 'lang': lang},
+        timeout: const Duration(seconds: 45),
       );
-      return asListOrEmpty(result['sessions']).map(AgentSessionSummary.fromJson).toList(growable: false);
+      result = response.statusCode == 200 ? tryDecodeJson(response.text) : _agentJson(path, response);
     }
-    const path = '$agentBackendsPath/sessions';
-    final response = await (await _agentConnection()).get(
-      path,
-      query: {'backend': backend, 'cwd': ?cwd, 'lang': lang},
-      timeout: const Duration(seconds: 45),
-    );
-    return asListOrEmpty(
-      asMapOrEmpty(_agentJson(path, response))['sessions'],
-    ).map(AgentSessionSummary.fromJson).toList(growable: false);
+    // Only a complete catalog can replace the last successful drawer snapshot.
+    final rows = asList(asMap(result)?['sessions']);
+    if (rows == null) throw const DshProtocolException('Expected an agent sessions list');
+    return rows.map((row) {
+      final session = AgentSessionSummary.fromJson(row);
+      if (session.id.trim().isEmpty) throw const DshProtocolException('Missing agent session id');
+      return session;
+    }).toList(growable: false);
   }
 
   /// An image an agent event carries (see `AgentImage`).

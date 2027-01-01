@@ -46,7 +46,6 @@ import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/quick_panel_state.dart';
 import '../../state/session_search.dart' show folderLabel;
-import '../../state/workspaces_state.dart';
 import '../agents/agent_widgets.dart' show AgentRow;
 import '../chat/agent/agent_cards.dart' show AgentPlanWell;
 import '../chat/agent/agent_handoff_sheet.dart';
@@ -487,8 +486,7 @@ class _Overview extends StatelessWidget {
             onChanges: files.isEmpty ? null : () => onPane(AgentConversationPanel.changes),
           ),
         _Basics(view: view, version: version, started: started, onHandOff: onHandOff),
-        if (hasBridge && extSessionId != null)
-          NativeOverviewCards(sessionId: extSessionId!, backend: view.backendId),
+        if (hasBridge && extSessionId != null) NativeOverviewCards(sessionId: extSessionId!, backend: view.backendId),
         if (view.capabilities.account && view.session != null)
           AgentAccountCard(key: ValueKey(view.session!.key), backendId: view.backendId),
         if (goal != null || todos.isNotEmpty)
@@ -694,12 +692,13 @@ class _Basics extends ConsumerWidget {
     final cwd = [
       transcript.cwd,
       view.session?.cwd,
-      if (!started) ref.watch(selectedWorkspaceProvider)?.path,
+      if (!started) ref.watch(agentWorkspaceCwdProvider),
     ].firstWhere((c) => c?.isNotEmpty ?? false, orElse: () => null);
     final workspace = folderLabel(cwd);
     final host = ref.watch(activeHostProvider);
     final connection = ref.watch(passiveActiveConnectionProvider);
-    final hostDisplay = connection?.label ??
+    final hostDisplay =
+        connection?.label ??
         (host.isLocal ? l10n.commonThisPhone : hostLabel(host.kind, ref.watch(hostNameProvider(host))));
     final model = view.model;
     final modelName = caps.models.where((o) => o.id == model).firstOrNull?.label ?? agentShortModel(model);
@@ -712,8 +711,7 @@ class _Basics extends ConsumerWidget {
     final modeId = controls.mode;
     final mode = switch (modeId) {
       final id? => modeOptions.where((o) => o.id == id).firstOrNull?.label ?? id,
-      null when modeOptions.isNotEmpty =>
-        agentActiveModeOption(controls)?.label ?? l10n.commonDefault,
+      null when modeOptions.isNotEmpty => agentActiveModeOption(controls)?.label ?? l10n.commonDefault,
       null => null,
     };
     AgentRateWindow? limit;
@@ -759,11 +757,7 @@ class _Basics extends ConsumerWidget {
                 title: l10n.shellPanelWorkspace,
                 value: workspace,
               ),
-            setting(
-              icon: AppIcons.remoteHosts,
-              title: l10n.shellPanelHost,
-              value: hostDisplay,
-            ),
+            setting(icon: AppIcons.remoteHosts, title: l10n.shellPanelHost, value: hostDisplay),
             // Its official sign-in or a channel: a tap switches.
             if (agentHasChannels(backendInfo))
               setting(
@@ -913,7 +907,9 @@ class _ForkSessionState extends ConsumerState<_ForkSession> {
 
   Future<void> _fork() async {
     final view = widget.view, host = widget.host;
-    bool current() => mounted && ref.read(activeHostProvider) == host &&
+    bool current() =>
+        mounted &&
+        ref.read(activeHostProvider) == host &&
         ref.read(agentChatProvider).conversation == view.conversation;
     if (_saving || !current()) return;
     final l10n = context.l10n;

@@ -14,7 +14,9 @@ import '../../state/connection_state.dart';
 import '../../state/deepseek_import_state.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/hosts_state.dart';
+import '../../state/read_list_identity.dart';
 import '../../state/sessions_state.dart';
+import '../../state/workspace_sessions.dart';
 import '../../state/workspaces_state.dart';
 import '../common/confirm_dialog.dart';
 import '../common/app_sheet.dart';
@@ -38,8 +40,19 @@ Future<Workspace?> addWorkspace(BuildContext context, {WorkspaceEntry entry = Wo
   final container = ProviderScope.containerOf(context, listen: false);
   final messenger = ScaffoldMessenger.maybeOf(context);
   final connection = container.read(activeConnectionProvider).value;
-  bool stillHere() =>
-      context.mounted && identical(container.read(activeConnectionProvider).value?.client, connection?.client);
+  final client = container.read(readListLiveConnectionProvider)?.client;
+  if (client == null) return null;
+  // Begin following before opening the picker even when launched directly.
+  container.read(workspacesProvider);
+  var generation = client.mux.generation;
+  bool current([Workspace? added]) {
+    if (!context.mounted || !identical(container.read(readListLiveConnectionProvider)?.client, client)) return false;
+    generation ??= client.mux.generation;
+    if (!identical(client.mux.generation, generation)) return false;
+    final registry = container.read(workspacesProvider);
+    return registry.ready && (added == null || registry.byId(added.workspaceId)?.path == added.path);
+  }
+
   try {
     final path = await switch (entry) {
       WorkspaceEntry.typePath => askFolderPath(context, confirm: l10n.commonAdd),
@@ -48,21 +61,22 @@ Future<Workspace?> addWorkspace(BuildContext context, {WorkspaceEntry entry = Wo
       ),
       _ => showDirectoryPicker(context, title: l10n.remoteWorkspaceAdd, confirmLabel: l10n.commonAdd),
     };
-    if (path == null || !stillHere()) return null;
+    if (path == null || !current()) return null;
     final workspace = await container.read(workspacesProvider.notifier).add(path);
-    if (!stillHere()) return null;
+    if (!current(workspace)) return null;
     final prefs = container.read(workspacePrefsProvider.notifier);
     if (parentFolder(path) case final parent?) await prefs.remember(parent);
-    if (!stillHere()) return null;
+    if (!current(workspace)) return null;
     if (entry == WorkspaceEntry.browser) {
       await prefs.select(workspace.workspaceId);
     } else {
       await prefs.showProjects(startIn: workspace.workspaceId);
     }
+    if (!current(workspace)) return null;
     messenger?.showBriefNotice(l10n.remoteWorkspaceAdded(workspaceTitle(workspace)));
     return workspace;
   } catch (e) {
-    if (stillHere()) {
+    if (current()) {
       messenger?.showSnackBar(SnackBar(content: Text(workspaceErrorText(e, fallback: l10n.remoteWorkspaceErrAdd))));
     }
     return null;
@@ -73,14 +87,13 @@ Future<Workspace?> addWorkspace(BuildContext context, {WorkspaceEntry entry = Wo
 /// before folding: two versions may belong to different workspaces.
 final workspaceCountsProvider = Provider<Map<String?, int>>((ref) {
   final versions = ref.watch(drawerReplyVersionsProvider);
-  final visible = {
-    for (final s in ref.watch(sessionsProvider).value ?? const <SessionSummary>[])
-      s.sessionId: versions?.drawerGroupId(s.sessionId) ?? s.sessionId,
-  };
+  final visible = ref.watch(workspaceSessionsProvider);
+  if (visible == null) return const {};
+  int count(Iterable<String> ids) => ids.map((id) => versions?.drawerGroupId(id) ?? id).toSet().length;
   return {
-    null: visible.values.toSet().length,
-    for (final w in ref.watch(workspacesProvider).workspaces)
-      w.workspaceId: w.sessionIds.map((id) => visible[id]).nonNulls.toSet().length,
+    null: count(visible.all.map((s) => s.sessionId)),
+    for (final group in visible.groups.entries)
+      group.key: count(group.value.map((s) => s.sessionId).followedBy(visible.missing[group.key] ?? const <String>{})),
   };
 });
 
@@ -199,7 +212,8 @@ class _WorkspaceActions extends ConsumerWidget {
     final l10n = context.l10n;
     final workspace = ref.watch(workspacesProvider.select((s) => s.byId(workspaceId)));
     final prefs = ref.watch(workspacePrefsProvider);
-    final count = ref.watch(workspaceCountsProvider.select((c) => c[workspaceId] ?? 0));
+    final count = ref.watch(workspaceCountsProvider.select((c) => c[workspaceId]));
+    final pending = ref.watch(workspaceSessionsProvider.select((s) => s?.missing.containsKey(workspaceId) == true));
     final local = ref.watch(activeConnectionProvider.select((c) => c.value?.isLocal ?? true));
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
@@ -230,11 +244,13 @@ class _WorkspaceActions extends ConsumerWidget {
                     overflow: TextOverflow.ellipsis,
                     style: AppType.monoLabel(color: theme.colorScheme.onSurfaceVariant),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    conversationCountLabel(count),
-                    style: AppType.tabular(theme.textTheme.bodySmall!.copyWith(color: colors.textTertiary)),
-                  ),
+                  if (count != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '${pending ? "≤" : ""}${conversationCountLabel(count)}',
+                      style: AppType.tabular(theme.textTheme.bodySmall!.copyWith(color: colors.textTertiary)),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -252,9 +268,7 @@ class _WorkspaceActions extends ConsumerWidget {
                   ListPageRow(
                     icon: AppIcons.download,
                     title: l10n.dsImportTitle,
-                    onTap: () => SheetNavigator.of(
-                      context,
-                    ).push((_) => DeepSeekImportPane(workspaceId: workspaceId)),
+                    onTap: () => SheetNavigator.of(context).push((_) => DeepSeekImportPane(workspaceId: workspaceId)),
                   ),
                 ListPageRow(icon: AppIcons.rename, title: l10n.commonRename, chevron: false, onTap: onRename),
                 ListPageRow(

@@ -9,6 +9,7 @@ import '../l10n/l10n.dart';
 import '../links/system_browser.dart';
 import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
+import '../remote/remote_idle.dart';
 import 'android_features.dart';
 import 'app_info.dart';
 import '../remote/relay/relay_backend.dart';
@@ -726,6 +727,7 @@ final relayBackendProvider = Provider<RelayBackend>((ref) {
   final backend = DshRemoteRelayBackend(
     secrets: ref.watch(secretStoreProvider),
     serverUrl: ref.watch(relayServerProvider),
+    routeBusy: (carrier) => !ref.mounted || RemoteIdle.busy(ref, carrier, reconnecting: true),
     clientVersion: AppInfo.version.split('+').first,
     // flutter_webrtc has no HarmonyOS implementation: straight to the relay,
     // not two handshakes that fail on the way there.
