@@ -1,13 +1,20 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dsh_app/notify/chat_alerts.dart';
 import 'package:dsh_app/remote/link_status.dart';
 import 'package:dsh_app/remote/remote_background.dart';
 import 'package:dsh_app/state/android_features.dart';
+import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/read_list_identity.dart';
+import 'package:dsh_app/state/session_list_refresh.dart';
+import 'package:dsh_app/state/sessions_state.dart';
+import 'package:dsh_app/state/workspaces_state.dart';
 import 'package:dsh_client/dsh_client.dart';
-import 'package:dsh_remote/dsh_remote.dart' show RemoteTunnelCarrier;
+import 'package:dsh_remote/dsh_remote.dart' show RemoteHostSession, RemoteTunnelCarrier;
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +23,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../packages/dsh_client/test/support/companion_signal_host.dart';
 import '../remote/traffic/fake_host.dart';
+import '../state/read_list_refresh_test.dart' show SwitchWorkspaces;
 
 const _host = HostRef.ssh('remote');
 const _channel = MethodChannel('io.github.ccch1mneyyy.dsh_app/remote_background');
@@ -39,6 +47,10 @@ class _Client extends DshClient {
 class _Tunnel implements RemoteTunnelCarrier {
   int sleeps = 0;
   int wakes = 0;
+
+  @override
+  RemoteHostSession? get session => null;
+
   @override
   bool suspendIfIdle() {
     sleeps++;
@@ -47,6 +59,37 @@ class _Tunnel implements RemoteTunnelCarrier {
 
   @override
   void resume() => wakes++;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Mobile extends Fake implements RemoteHostSession {
+  @override
+  bool lanExcluded = false;
+
+  @override
+  String transport = 'lan';
+}
+
+class _Handoff extends FakeTunnelCarrier implements RemoteTunnelCarrier {
+  _Handoff(super.host);
+
+  @override
+  final _Mobile session = _Mobile();
+  int lists = 0;
+
+  @override
+  Set<String> get peerCapabilities => const {'remote.session.events.v1'};
+
+  @override
+  Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
+    if (endpoint == 'session/list') {
+      lists++;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    return super.call(endpoint, args, timeout: timeout);
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -63,7 +106,7 @@ class _Link implements HostLink {
   @override
   Stream<HostLinkStatus> get statuses => _statuses.stream;
   @override
-  DshClient? get currentClient => _client;
+  DshClient? get currentClient => _status.isConnected ? _client : null;
   @override
   Stream<DshClient> get clients => _clients.stream;
 
@@ -97,6 +140,141 @@ List<SessionSummary> _running(String id) => [
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final demand in [
+    'wifi',
+    'search',
+    'archive',
+    'DSH',
+    'refresh',
+    'alerts',
+    'pending turn',
+    'repeat idle',
+    'P2P without hint',
+    'turn without hint',
+    'work',
+    'hidden',
+    'deadline',
+    'running',
+    'computer',
+    'fast DSH',
+  ]) {
+    test(
+      'Codex mobile handoff shares one DSH snapshot on $demand',
+      () => fakeAsync((clock) {
+        final relay = demand == 'computer' ? const HostRef.computer('mobile') : const HostRef.relay('mobile');
+        SharedPreferences.setMockInitialValues({ActiveHostController.prefsKey: relay.encode()});
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(_channel, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+        final lifecycle = TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged;
+        lifecycle(AppLifecycleState.resumed);
+        final host = FakeHost(topLevel: 1, subagents: 0, resident: 1, longTurns: 1);
+        host.sessions['S0']!.running = demand == 'running';
+        final tunnel = _Handoff(host);
+        final client = DshClient.withCarrier(tunnel);
+        final link = _Link();
+        final connection = HostConnection(client: client, isLocal: false, kind: relay.kind, hostId: relay.id);
+        final scope = ProviderContainer(
+          overrides: [
+            operatingSystemProvider.overrideWithValue('android'),
+            hostLinkProvider(relay).overrideWithValue(link),
+            activeConnectionProvider.overrideWithValue(AsyncData(connection)),
+            readListIdentityProvider.overrideWithValue(null),
+            workspacesProvider.overrideWith(
+              () => SwitchWorkspaces(const WorkspacesState(status: WorkspacesStatus.ready)),
+            ),
+          ],
+        );
+        final alerts = HostAlertTracker(
+          host: relay,
+          androidTunnel: true,
+          source: DshAlertSource(client),
+          onAlert: (_) {},
+          onWithdraw: (_, _, _) {},
+          onSessionGone: (_, _) {},
+        );
+        try {
+          scope.listen(remoteBackgroundProvider, (_, _) {});
+          clock.flushMicrotasks();
+          unawaited(scope.read(agentBackendChoiceProvider.notifier).select('codex'));
+          clock.flushMicrotasks();
+          link.setPhase(HostLinkPhase.connected, client: client);
+          clock.elapse(Duration.zero);
+          unawaited(client.mux.start());
+          clock.elapse(const Duration(milliseconds: 1));
+          expect(client.mux.generation, isNotNull);
+          alerts.start();
+          scope.listen(sessionsProvider, (_, _) {});
+          clock.elapse(const Duration(seconds: 1));
+          final baseline = tunnel.lists;
+          expect(baseline, greaterThan(0));
+
+          void reconnect({required bool mobile}) {
+            final old = client.mux.generation;
+            tunnel.session.lanExcluded = mobile && !demand.endsWith('without hint');
+            tunnel.session.transport = !mobile ? 'lan' : demand == 'turn without hint' ? 'turn' : 'p2p';
+            link.setPhase(HostLinkPhase.reconnecting);
+            clock.elapse(Duration.zero);
+            client.mux.reconnect();
+            clock.elapse(const Duration(milliseconds: 5));
+            link.setPhase(HostLinkPhase.connected);
+            clock.elapse(demand == 'fast DSH' ? const Duration(milliseconds: 30) : const Duration(seconds: 1));
+            expect(client.mux.generation, isNotNull);
+            expect(client.mux.generation, isNot(same(old)));
+            expect(scope.read(activeAgentBackendProvider), 'codex');
+          }
+
+          host.sessions['S0']!.title = 'changed while away';
+          if (demand == 'pending turn') alerts.markPromptActivity('S0');
+          reconnect(mobile: true);
+          if (demand != 'running' && demand != 'pending turn') {
+            if (demand == 'repeat idle') {
+              host.emit('api-session/status', ['S0', false]);
+              clock.elapse(const Duration(seconds: 2));
+            }
+            expect(tunnel.lists, baseline);
+            if (demand == 'deadline') clock.elapse(const Duration(seconds: 90));
+            reconnect(mobile: true);
+            expect(tunnel.lists, baseline);
+          }
+          switch (demand) {
+            case 'wifi' || 'repeat idle' || 'P2P without hint' || 'turn without hint':
+              reconnect(mobile: false);
+            case 'search':
+              scope.listen(sessionListRefreshProvider(null), (_, _) {});
+            case 'archive':
+              scope.listen(sessionListRefreshProvider(SessionArchiveFilter.archived), (_, _) {});
+            case 'DSH' || 'fast DSH':
+              unawaited(scope.read(agentBackendChoiceProvider.notifier).select(null));
+            case 'refresh':
+              unawaited(scope.read(sessionsProvider.notifier).refresh());
+            case 'alerts':
+              unawaited(alerts.resync());
+            case 'work':
+              host.emit('api-session/status', ['S0', true]);
+            case 'hidden':
+              lifecycle(AppLifecycleState.inactive);
+              lifecycle(AppLifecycleState.hidden);
+            case 'deadline' || 'computer':
+              clock.elapse(Duration(seconds: demand == 'deadline' ? 30 : 120));
+            case 'running' || 'pending turn':
+              break;
+          }
+          clock.elapse(const Duration(seconds: 1));
+          expect(tunnel.lists, baseline + 1);
+          expect(scope.read(sessionsProvider).requireValue.single.title, 'changed while away');
+          expect(scope.read(agentBackendChoiceProvider), demand.endsWith('DSH') ? isNull : 'codex');
+        } finally {
+          scope.dispose();
+          unawaited(alerts.dispose());
+          unawaited(client.close());
+          unawaited(link.close());
+          clock.flushMicrotasks();
+        }
+      }),
+    );
+  }
 
   testWidgets('only a confirmed idle snapshot without background opt-ins releases the remote service', (tester) async {
     const relay = HostRef.relay('idle');
@@ -146,6 +324,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1));
     lifecycle(AppLifecycleState.hidden);
     lifecycle(AppLifecycleState.inactive);
+    // Android can show the Activity behind a system dialog without giving it focus.
+    expect(tunnel.wakes, 1);
     lifecycle(AppLifecycleState.resumed);
     expect(tunnel.wakes, 1);
     link.setPhase(HostLinkPhase.connected);

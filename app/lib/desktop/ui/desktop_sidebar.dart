@@ -28,10 +28,8 @@ import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/agent_known_state.dart';
 import '../../state/agent_live_state.dart';
-import '../../state/drawer_view_state.dart';
 import '../../state/hive_state.dart';
 import '../../state/update_state.dart';
-import '../../state/workspaces_state.dart';
 import '../../ui/chat/agent/agent_mark.dart';
 import '../../ui/common/scroll_edge_fade.dart';
 import '../../ui/common/status_dot.dart';
@@ -354,8 +352,7 @@ class _Chats extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n, theme = Theme.of(context), colors = DshColors.of(context);
     final external = ref.watch(activeAgentBackendProvider) != null;
-    final switcher =
-        ref.watch(workspacesProvider.select((s) => s.ready)) || ref.watch(drawerScopeProvider)?.readOnly == true;
+    final switcher = ref.watch(workspaceSwitcherVisibleProvider);
     return Material(
       type: MaterialType.transparency,
       child: Column(

@@ -878,9 +878,8 @@ class HiveWatch {
       neighbour.close();
     }
     _neighbours.clear();
-    await _pushes?.cancel();
-    await _changes.close();
-    await _channel.dispose();
+    // Cancel the pending link deadline before waiting for any listener to drain.
+    await Future.wait([if (_pushes != null) _pushes!.cancel(), _changes.close(), _channel.dispose()]);
   }
 }
 

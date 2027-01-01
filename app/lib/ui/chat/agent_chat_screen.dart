@@ -16,6 +16,7 @@ import '../../notify/chat_alerts.dart' show AlertKind, approvalText, questionTex
 import '../../plugins/native/native_model.dart';
 import '../../plugins/native/native_state.dart';
 import '../../plugins/native/native_surface.dart';
+import '../../remote/link_status.dart' show HostLinkDiagnosticCode, HostLinkPhase;
 import '../../speech/read_aloud.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/agent_settings_state.dart' show agentChatControlsProvider, agentChatDefaultsProvider;
@@ -59,6 +60,7 @@ import '../remote/agent_settings_page.dart';
 import '../remote/agent_sign_in_page.dart';
 import '../remote/channels/agent_channel_sheet.dart';
 import '../remote/channels/channel_bits.dart' show agentHasChannels;
+import '../remote/remote_screen.dart';
 import '../session/agent_conversation_panel.dart' show AgentConversationPanel, openAgentDetail;
 import '../terminal/terminal_open.dart';
 import '../theme/app_icons.dart';
@@ -1005,7 +1007,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     // As short as DSH's own: the pill has room for a few words beside the
     // title, and the agent's name is what tells this chat apart.
     final started = view.started || view.saved != null || view.items.isNotEmpty;
-    final connected = view.connected && connection != null;
+    // A retained client can outlive its host link. Retrying the chat watch
+    // alone cannot release a terminal connection refusal.
+    final failure = host.isLocal || host.isThisComputer
+        ? null
+        : ref.watch(hostLinkStatusProvider(host).select((s) {
+            final link = s.value;
+            return link?.phase == HostLinkPhase.failed ? link : null;
+          }));
+    final canRetry = failure?.error?.retryable == true ||
+        failure?.error?.diagnosticCode == HostLinkDiagnosticCode.remoteConnectionReplaced;
+    final connected = failure == null && view.connected && connection != null;
     final viewport = ChatViewport.of(context);
     final narrow = viewport.narrow;
     // DSH's rule for the model at the composer's foot: a phone held upright.
@@ -1030,7 +1042,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
         : view.loading
         ? l10n.agentOpeningSession
         : null;
-    final status = !view.connected
+    final status = failure != null
+        ? HeaderStatus(StatusTone.error, failure.error?.message ?? l10n.commonConnectionFailed)
+        : !view.connected
         ? HeaderStatus(StatusTone.warn, l10n.chatReconnecting)
         : starting != null
         ? HeaderStatus(StatusTone.busy, starting)
@@ -1182,7 +1196,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
               // room, and the model moves to the composer's foot. A new chat's
               // title is only 「新对话」: the model it will start on sits here,
               // once there is a Host to send to.
-              trailing: narrow && (started || !connected) ? null : const AgentModelChip(),
+              trailing: failure != null
+                  ? IconButton(
+                      tooltip: canRetry ? l10n.remoteReconnect : l10n.remoteManageHosts,
+                      icon: Icon(canRetry ? AppIcons.retry : AppIcons.remoteHost),
+                      onPressed: () {
+                        if (canRetry) {
+                          ref.read(remoteConnectionProvider(host).notifier).retry();
+                        } else {
+                          Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()));
+                        }
+                      },
+                    )
+                  : narrow && (started || !connected)
+                  ? null
+                  : const AgentModelChip(),
               dshSession: false,
               sessionId: extSessionId,
               backend: view.backendId,

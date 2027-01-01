@@ -160,7 +160,15 @@ void main() {
       final first = await link.open();
       final published = <DshClient>[];
       link.clients.listen(published.add);
-      relay.onState!(RelayConnectionState.failed, const HostLinkError(HostLinkErrorKind.other, 'replaced'));
+      final replaced = DshRemoteRelayBackend.describe(
+        const remote.RemoteFailure('CONNECTION_REPLACED', 'replaced', retryable: false),
+      );
+      relay.onState!(RelayConnectionState.reconnecting, replaced);
+      link.kick();
+      expect(relay.reconnected, isEmpty, reason: 'the mux is already stopping');
+      relay.onState!(RelayConnectionState.failed, replaced);
+      link.kick();
+      expect(relay.reconnected, isEmpty);
       expect(link.status.phase, HostLinkPhase.failed);
       link.retry();
       expect(relay.reconnected, [first], reason: 'client.remoteCarrier.reconnect()');
@@ -187,6 +195,58 @@ void main() {
       expect(relay.connects, 3);
     });
 
+    test('offline lookup during a new attempt never strands recovery on the retired client', () async {
+      var online = true;
+      final recovering = RelayHostLink(
+        backend: relay,
+        hostId: 'mac',
+        resolveHost: () async => online
+            ? sampleRelayHosts.first
+            : const RelayHost(id: 'mac', name: 'Mac', online: false),
+        backoff: Backoff(maxAttempts: 0),
+      );
+      addTearDown(recovering.close);
+      final first = await recovering.open();
+      final stale = relay.onState!;
+      stale(RelayConnectionState.failed, const HostLinkError(HostLinkErrorKind.other, 'replaced'));
+      online = false;
+      await expectLater(recovering.open(), throwsA(isA<HostLinkError>()));
+      expect(recovering.status.error?.kind, HostLinkErrorKind.hostOffline);
+      expect(relay.closedClients, contains(first));
+
+      online = true;
+      final published = recovering.clients.first;
+      recovering.kick();
+      final next = await published;
+      stale(RelayConnectionState.disconnected, null);
+      expect(next, isNot(same(first)));
+      expect(recovering.currentClient, same(next));
+      expect(relay.reconnected, isEmpty);
+    });
+
+    test('network recovery during a pending lookup supersedes a stale offline result once', () async {
+      final stale = Completer<RelayHost?>();
+      var lookups = 0;
+      final openingLink = RelayHostLink(
+        backend: relay,
+        hostId: 'mac',
+        resolveHost: () => ++lookups == 1 ? stale.future : Future.value(sampleRelayHosts.first),
+        backoff: Backoff(maxAttempts: 0),
+      );
+      addTearDown(openingLink.close);
+      final opening = openingLink.open();
+      expect(openingLink.status.phase, HostLinkPhase.connecting);
+      openingLink.kick();
+      openingLink.kick();
+      expect(lookups, 1);
+      stale.complete(const RelayHost(id: 'mac', name: 'Mac', online: false));
+      final client = await opening;
+      expect(openingLink.currentClient, same(client));
+      expect(lookups, 2);
+      expect(relay.connects, 1);
+      expect(relay.probes, 0, reason: 'the dial itself used the new network');
+    });
+
     test('kick restarts after the retry budget was exhausted', () async {
       relay.connectErrors.addAll(
         List.filled(3, const HostLinkError(HostLinkErrorKind.unreachable, '暂时不可用', retryable: true)),
@@ -197,6 +257,31 @@ void main() {
       link.kick();
       await connected;
       expect(relay.connects, 4);
+    });
+
+    test('resume at the final offline notification retries once after the failed open settles', () async {
+      var lookups = 0;
+      final recovering = RelayHostLink(
+        backend: relay,
+        hostId: 'mac',
+        resolveHost: () async => ++lookups == 1
+            ? const RelayHost(id: 'mac', name: 'Mac', online: false)
+            : sampleRelayHosts.first,
+        backoff: Backoff(maxAttempts: 0),
+      );
+      addTearDown(recovering.close);
+      final statuses = recovering.statuses.listen((status) {
+        if (status.phase == HostLinkPhase.failed && lookups == 1) {
+          recovering.kick();
+          recovering.kick();
+        }
+      });
+      addTearDown(statuses.cancel);
+      final connected = nextStatus(recovering, (s) => s.isConnected, what: '离线后恢复');
+      await expectLater(recovering.open(), throwsA(isA<HostLinkError>()));
+      await connected;
+      expect(lookups, 2);
+      expect(relay.connects, 1);
     });
 
     test('old disconnected callbacks are ignored; current disconnect becomes idle', () async {

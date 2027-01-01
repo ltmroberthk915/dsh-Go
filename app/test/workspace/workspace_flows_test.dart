@@ -8,6 +8,8 @@ import 'dart:ui' show Tristate;
 
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/drawer_view_state.dart';
+import 'package:dsh_app/state/read_list_identity.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/workspaces_state.dart';
 import 'package:dsh_app/ui/common/breadcrumb_row.dart';
@@ -139,6 +141,7 @@ void main() {
 
       // An empty workspace says so.
       await _openSwitcher(tester);
+      expect(find.descendant(of: find.byType(WorkspaceSheet), matching: find.text('0')), findsWidgets);
       await tester.tap(find.text('notes'));
       await _settle(tester);
       expect(find.text('这里还没有对话'), findsOneWidget);
@@ -148,6 +151,37 @@ void main() {
       await _settle(tester);
       expect(_titles(tester), hasLength(6));
       expect(container.read(workspacePrefsProvider).selected, isNull);
+    });
+
+    testWidgets('paired DSH searches and selects unregistered folders without claiming their chats', (tester) async {
+      const host = HostRef.relay('paired-dsh');
+      final carrier = sampleWorkspaceHost()
+        ..seedWorkspace('/root/archive')
+        ..seedWorkspace('/root/notes-2');
+      carrier.sessions.singleWhere((s) => s['sessionId'] == 's5')['cwd'] = r'D:\Code\Old';
+      final client = DshClient.withCarrier(carrier);
+      addTearDown(client.close);
+      await client.mux.start();
+      final conn = HostConnection(client: client, isLocal: false, kind: host.kind, hostId: host.id);
+      final c = await _pump(tester, Scaffold(body: WorkspaceSwitcher(onManage: () {})), [
+        ...workspaceOverrides(carrier, connection: conn, livePrefs: true),
+        activeHostProvider.overrideWith(() => _FixedHost(host)),
+        readListIdentityProvider.overrideWithValue(const ReadListIdentity('paired-dsh')),
+      ]);
+      await _openSwitcher(tester);
+      await tester.enterText(find.byType(EditableText), 'd:/code/old');
+      await _settle(tester);
+      final folder = find.widgetWithText(ListPageRow, 'Old');
+      expect(tester.widget<ListPageRow>(folder).meta, '1');
+      await tester.tap(folder);
+      await _settle(tester);
+      expect(c.read(drawerScopeProvider)!.sessions.map((s) => s.sessionId), ['s5']);
+      expect(c.read(workspacePrefsProvider).selected, isNull);
+      expect(carrier.argsOf('workspace/create'), isEmpty);
+      await _openSwitcher(tester);
+      await tester.tap(find.widgetWithText(ListPageRow, '全部对话'));
+      await _settle(tester);
+      expect(c.read(drawerScopeProvider)!.sessions, hasLength(6));
     });
 
     testWidgets('switcher searches locally by title, both paths and group without reordering', (tester) async {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteDshClient;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,7 +12,10 @@ import '../../../desktop/ui/desktop_bits.dart' show desktopHoverFill;
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/agent_backend_state.dart';
+import '../../../state/codex_workspaces.dart';
+import '../../../state/connection_state.dart';
 import '../../../state/hosts_state.dart';
+import '../../../state/read_list_identity.dart';
 import '../../../state/session_search.dart' show folderLabel;
 import '../../../state/workspaces_state.dart';
 import '../../common/empty_view.dart';
@@ -23,12 +27,45 @@ import '../../theme/theme.dart';
 import '../sessions_drawer.dart' show sessionSelectionColor;
 import 'session_tile.dart';
 
+typedef _HistorySource = ({DshClient client, MuxGeneration? generation});
+
+// A computer can serve agents without DSH. Keep the direct desktop route
+// and allow carriers that don't use a mux, but reject a previous host/client.
+final _historySourceProvider = Provider.autoDispose<_HistorySource?>((ref) {
+  final host = ref.watch(activeHostProvider);
+  final connection = ref.watch(agentBackendsConnectionProvider);
+  if (connection == null) return null;
+  final desktopFallback = connection.isThisComputer && host.isLocal;
+  if (!desktopFallback && (host.kind != connection.kind || (!host.isLocal && host.id != connection.hostId))) {
+    return null;
+  }
+  if (!connection.isThisComputer) {
+    final current = ref.watch(activeConnectionProvider);
+    if (current.isLoading || current.hasError) return null;
+  }
+  final client = connection.client;
+  // Direct desktop agents can answer HTTP even when the DSH mux never starts.
+  if (host.kind != HostKind.relay && !client.isRemote) return (client: client, generation: null);
+  final mux = watchReadListMux(ref, client);
+  if (mux.generation == null || mux.state != DshConnectionState.connected) return null;
+  return (client: client, generation: mux.generation);
+});
+
+// A device id alone does not authorize replay of another account's history.
+final _codexOwnerProvider = Provider.autoDispose<String?>((ref) {
+  if (ref.watch(activeAgentBackendProvider) != 'codex' || ref.watch(activeHostProvider).kind != HostKind.relay) {
+    return null;
+  }
+  return ref.watch(readListIdentityProvider)?.digest;
+});
+
 /// An external agent's saved sessions on the active Host, as last read.
 @immutable
 class AgentSessionsState {
   const AgentSessionsState({
     this.sessions = const [],
     this.loaded = false,
+    this.confirmed = false,
     this.refreshing = false,
     this.failed = false,
   });
@@ -38,6 +75,10 @@ class AgentSessionsState {
 
   /// A list is in hand: the Host's, or the one kept from last time.
   final bool loaded;
+
+  /// Only a completed Host read can supply workspace counts. Preferences
+  /// contain at most the first 100 rows, even on a successful prior launch.
+  final bool confirmed;
 
   /// The Host is being asked.
   final bool refreshing;
@@ -68,7 +109,9 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
   /// By [_id]: the lists as last read, and when the Host was last asked for
   /// each (absent: it has changed since, see [markStale]).
   static final _memory = <String, List<AgentSessionSummary>>{};
-  static final _askedAt = <String, DateTime>{};
+  // A fresh list on Wi-Fi says nothing about a replacement connection.
+  static final _freshness = Expando<Map<String, DateTime>>();
+  Map<String, DateTime> _askedAt = {};
 
   /// How long a list is fresh enough for the drawer opening again.
   static const _fresh = Duration(seconds: 10);
@@ -77,41 +120,53 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
   /// is kept.
   String? _id;
   String _prefName = '';
-  DshClient? _client;
+  _HistorySource? _source;
   String _backend = '';
+  String? _owner;
   Future<void>? _asking;
   Timer? _soon;
 
   @override
   AgentSessionsState build() {
-    final connection = ref.watch(agentBackendsConnectionProvider);
+    final source = _source = ref.watch(_historySourceProvider);
     final backend = ref.watch(activeAgentBackendProvider);
     final host = ref.watch(activeHostProvider);
     ref.onDispose(() => _soon?.cancel());
     _asking = null;
-    _client = connection?.client;
     _backend = backend ?? '';
-    if (connection == null || backend == null) {
+    final ownerId = _owner = ref.watch(_codexOwnerProvider);
+    if (backend == null || (source == null && ownerId == null)) {
       _id = null;
-      return const AgentSessionsState(loaded: true);
+      return const AgentSessionsState(failed: true);
     }
+    _askedAt = source == null ? {} : (_freshness[source.generation ?? source.client] ??= {});
     _prefName = '$_prefix.${host.kind.name}.${host.id}.$backend';
-    final id = _id = '$_prefName\n${cwd ?? ''}';
+    final id = _id = '$_prefName\n$ownerId\n${cwd ?? ''}';
     final kept = _memory[id];
-    if (kept != null) return AgentSessionsState(sessions: kept, loaded: true);
-    unawaited(Future.microtask(() => _recall(id)));
-    return const AgentSessionsState();
+    if (kept != null) {
+      return AgentSessionsState(
+        sessions: kept,
+        loaded: kept.isNotEmpty,
+        confirmed: _askedAt.containsKey(id),
+        failed: source == null,
+      );
+    }
+    final owner = ref;
+    unawaited(Future.microtask(() => _recall(owner, id)));
+    return AgentSessionsState(failed: source == null);
   }
 
   /// The list kept from the last launch.
-  Future<void> _recall(String id) async {
+  Future<void> _recall(Ref owner, String id) async {
     try {
+      if (!owner.mounted) return;
       final stored = (await SharedPreferences.getInstance()).getString(_prefName);
       final rows = stored == null ? null : (jsonDecode(stored) as Map)[cwd ?? ''];
-      if (!ref.mounted || id != _id || state.loaded || rows is! Map) return;
+      if (!owner.mounted || id != _id || state.loaded || rows is! Map || rows['owner'] != _owner) return;
       final sessions = [for (final row in rows['rows'] as List) AgentSessionSummary.fromJson(row)];
+      if (sessions.isEmpty) return;
       _memory[id] = sessions;
-      state = AgentSessionsState(sessions: sessions, loaded: true, refreshing: state.refreshing);
+      state = AgentSessionsState(sessions: sessions, loaded: true, refreshing: state.refreshing, failed: state.failed);
     } catch (_) {
       // No preferences here, or an unreadable value: the Host's list will do.
     }
@@ -128,49 +183,64 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
     return _asking = mine;
   }
 
-  /// [refresh], unless the Host was asked a moment ago and nothing has
-  /// happened since: the list coming into view. Always fetches when nothing is loaded yet.
+  /// Empty results are never a reason to skip the next visible read.
   void refreshIfStale() {
-    if (_id == null || _client == null) return;
+    if (_id == null || _source == null) return;
     final at = _askedAt[_id];
-    if (!state.loaded || at == null || DateTime.now().difference(at) > _fresh) unawaited(refresh());
+    if (state.sessions.isEmpty || at == null || DateTime.now().difference(at) > _fresh) unawaited(refresh());
   }
 
   /// [refresh] in a second (what just happened has reached the agent's
   /// files): a turn ended in front of the list.
-  void refreshSoon() {
+  void refreshSoon(bool Function() stillShown) {
     _soon?.cancel();
     _soon = Timer(const Duration(seconds: 1), () {
-      if (ref.mounted) unawaited(refresh());
+      if (ref.mounted && stillShown()) unawaited(refresh());
     });
   }
 
   /// A turn ended with the list out of sight: it is read when next shown.
   void markStale() => _askedAt.remove(_id);
 
+  /// Reconnecting will refresh automatically. Offer a manual read only when
+  /// it can actually reach a source.
+  bool get canRefresh => _source != null && _id != null;
+
   Future<void> _ask() async {
     final id = _id;
-    final client = _client;
+    final source = _source;
     final backend = _backend;
-    if (id == null || client == null) return;
+    if (id == null || source == null) return;
+    final owner = ref;
+    final client = source.client;
+    bool current() =>
+        owner.mounted &&
+        id == _id &&
+        source == _source &&
+        (source.generation == null || client.mux.generation == source.generation);
     if (!state.refreshing) state = AgentSessionsState(sessions: state.sessions, loaded: state.loaded, refreshing: true);
     final lang = appL10n.localeName.startsWith('zh') ? 'zh' : 'en';
     try {
       final listed = await client.agentBackendSessions(backend, cwd: cwd, lang: lang);
-      if (!ref.mounted || id != _id) return;
+      if (!current()) return;
       final sessions = [...listed]
         ..sort(
-          (a, b) => (_validUpdatedAt(b.updatedAt) ?? DateTime(0)).compareTo(_validUpdatedAt(a.updatedAt) ?? DateTime(0)),
+          (a, b) =>
+              (_validUpdatedAt(b.updatedAt) ?? DateTime(0)).compareTo(_validUpdatedAt(a.updatedAt) ?? DateTime(0)),
         );
       _memory[id] = sessions;
       // Stamp freshness only after a completed fetch so a cancelled or disposed request never
       // suppresses the next mount's load and leaves the skeleton stuck.
-      _askedAt[id] = DateTime.now();
-      state = AgentSessionsState(sessions: sessions, loaded: true);
+      if (sessions.isEmpty) {
+        _askedAt.remove(id);
+      } else {
+        _askedAt[id] = DateTime.now();
+      }
+      state = AgentSessionsState(sessions: sessions, loaded: true, confirmed: true);
       unawaited(_keep(sessions));
     } catch (_) {
+      if (!current()) return;
       _askedAt.remove(id);
-      if (!ref.mounted || id != _id) return;
       state = AgentSessionsState(sessions: state.sessions, loaded: state.loaded, failed: true);
     }
   }
@@ -178,11 +248,13 @@ class AgentSessionsController extends Notifier<AgentSessionsState> {
   /// Into the preferences, beside this agent's other folders' lists.
   Future<void> _keep(List<AgentSessionSummary> sessions) async {
     final name = _prefName;
+    final owner = _owner;
     try {
       final prefs = await SharedPreferences.getInstance();
       final stored = prefs.getString(name);
       final lists = <String, Object?>{...?(stored == null ? null : jsonDecode(stored) as Map<String, Object?>?)};
       lists[cwd ?? ''] = {
+        'owner': ?owner,
         'at': DateTime.now().millisecondsSinceEpoch,
         'rows': [
           for (final session in sessions.take(_keptRows))
@@ -210,8 +282,6 @@ final agentSessionsProvider = NotifierProvider.autoDispose.family<AgentSessionsC
 
 /// A row of an agent's session list.
 typedef AgentSessionRow = ({AgentSessionSummary session, bool running, bool current});
-
-String _folder(String? path) => (path ?? '').replaceAll(RegExp(r'[/\\]+$'), '');
 
 DateTime? _validUpdatedAt(DateTime? at) => at != null && at.millisecondsSinceEpoch > 0 ? at : null;
 
@@ -247,7 +317,7 @@ final agentSessionRowsProvider = Provider.autoDispose.family<List<AgentSessionRo
   if (current != null) {
     final at = sessions.indexWhere((s) => s.id == current);
     final listed = at < 0 ? null : sessions[at];
-    if (listed != null || cwd == null || _folder(view.cwd) == _folder(cwd)) {
+    if (listed != null || cwd == null || agentFolderKey(view.cwd) == agentFolderKey(cwd)) {
       final seen = _validUpdatedAt(listed?.updatedAt);
       final turnAt = _validUpdatedAt(view.at);
       final now = AgentSessionSummary(
@@ -276,6 +346,92 @@ final agentSessionRowsProvider = Provider.autoDispose.family<List<AgentSessionRo
   ];
 });
 
+/// Both the drawer (which stays mounted while closed) and the history sheet
+/// can outlive a transport. Read once when visible on a new connection.
+abstract class AgentHistoryState<T extends ConsumerStatefulWidget> extends ConsumerState<T>
+    with WidgetsBindingObserver {
+  bool _foreground = true;
+  bool _resumed = false;
+  Object? _visible;
+
+  @override
+  void initState() {
+    super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle != AppLifecycleState.paused && lifecycle != AppLifecycleState.hidden;
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (!_foreground) setState(() => _foreground = true);
+    } else if (state != AppLifecycleState.inactive) {
+      _foreground = false;
+      _resumed = true;
+      _visible = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  AgentSessionsState watchHistory(String? cwd) {
+    final source = ref.watch(_historySourceProvider);
+    final list = ref.watch(agentSessionsProvider(cwd));
+    final shown = _foreground && TickerMode.valuesOf(context).enabled && ModalRoute.isCurrentOf(context) != false;
+    final which = (ref.watch(activeHostProvider), source, ref.watch(activeAgentBackendProvider), cwd, ref.watch(_codexOwnerProvider));
+    bool stillShown() => mounted && _visible == which;
+    if (shown && source != null && which != _visible) {
+      final resumed = _resumed;
+      _resumed = false;
+      scheduleMicrotask(() {
+        if (!stillShown() || ref.read(_historySourceProvider) != source) return;
+        final sessions = ref.read(agentSessionsProvider(cwd).notifier);
+        if (resumed) sessions.markStale();
+        sessions.refreshIfStale();
+      });
+    }
+    _visible = shown ? which : null;
+    ref.listen(agentChatProvider.select((v) => v.running), (was, running) {
+      if (was != true || running) return;
+      final sessions = ref.read(agentSessionsProvider(cwd).notifier);
+      sessions.markStale();
+      if (stillShown()) sessions.refreshSoon(stillShown);
+    });
+    return list;
+  }
+}
+
+/// A disconnected history source needs a link retry, not another history RPC.
+class AgentHistoryFailure extends ConsumerWidget {
+  const AgentHistoryFailure({super.key, required this.sessions, required this.retained});
+
+  final AgentSessionsController sessions;
+  final bool retained;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final host = ref.watch(activeHostProvider);
+    final reconnect = !sessions.canRefresh && host.kind == HostKind.relay;
+    final error = reconnect ? ref.watch(hostLinkStatusProvider(host)).value?.error : null;
+    return EmptyView(
+      compact: true,
+      icon: AppIcons.offline,
+      title: reconnect && retained ? l10n.readListOffline : l10n.agentBackendHistoryFailed,
+      message: error?.message,
+      actionLabel: sessions.canRefresh || (reconnect && error?.retryable != false) ? l10n.commonRetry : null,
+      onAction: reconnect
+          ? () => ref.read(remoteConnectionProvider(host).notifier).retry()
+          : () => unawaited(sessions.refresh()),
+    );
+  }
+}
+
 /// The drawer's conversation list while an external agent engine is in use.
 class AgentSessionDrawerList extends ConsumerStatefulWidget {
   const AgentSessionDrawerList({super.key, required this.onClose});
@@ -286,45 +442,63 @@ class AgentSessionDrawerList extends ConsumerStatefulWidget {
   ConsumerState<AgentSessionDrawerList> createState() => _AgentSessionDrawerListState();
 }
 
-class _AgentSessionDrawerListState extends ConsumerState<AgentSessionDrawerList> {
-  /// The drawer is open (it stays mounted while closed), and the list it
-  /// was last open on.
-  bool _shown = false;
-  Object? _list;
-
+class _AgentSessionDrawerListState extends AgentHistoryState<AgentSessionDrawerList> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final backend = ref.watch(activeAgentBackendProvider)!;
-    final cwd = ref.watch(selectedWorkspaceProvider)?.path;
+    final codex = backend == 'codex';
+    final cwd = ref.watch(agentWorkspaceCwdProvider);
     final label = ref.watch(
       agentBackendsProvider.select((s) => s.value?.backends.where((b) => b.id == backend).firstOrNull?.label),
     );
-    final list = ref.watch(agentSessionsProvider(cwd));
-    final rows = ref.watch(agentSessionRowsProvider(cwd));
-    final sessions = ref.read(agentSessionsProvider(cwd).notifier);
-
-    // Opened, reconnected, or on another list while open: what changed on the Host
-    // meanwhile is asked for behind the rows. Closed, nothing is asked.
-    final shown = TickerMode.valuesOf(context).enabled && ModalRoute.isCurrentOf(context) != false;
-    final client = ref.watch(agentBackendsConnectionProvider.select((c) => c?.client));
-    final which = (ref.watch(activeHostProvider), client, backend, cwd);
-    final needsInitialLoad = client != null && !list.loaded && !list.refreshing && !list.failed;
-    if (shown && (!_shown || which != _list || needsInitialLoad)) {
-      scheduleMicrotask(() {
-        if (mounted) ref.read(agentSessionsProvider(cwd).notifier).refreshIfStale();
-      });
+    void showAll() {
+      ref.read(agentSessionsProvider(null).notifier).markStale();
+      if (codex) {
+        unawaited(ref.read(codexWorkspaceProvider.notifier).select(const []));
+      } else {
+        unawaited(ref.read(workspacePrefsProvider.notifier).select(null));
+      }
     }
-    _shown = shown;
-    _list = which;
-    // A turn's end changes the list: a new session, a title, the order.
-    ref.listen(agentChatProvider.select((v) => v.running), (was, running) {
-      if (was != true || running) return;
-      final sessions = ref.read(agentSessionsProvider(cwd).notifier);
-      _shown ? sessions.refreshSoon() : sessions.markStale();
-    });
 
-    if (rows.isEmpty && !list.loaded && !list.failed) return const AgentSessionSkeleton();
+    // A selected folder without its registry entry isn't an all-folders request.
+    final paths = codex ? ref.watch(codexWorkspaceProvider).asData?.value : null;
+    final prefs = codex
+        ? (loaded: paths != null, selected: cwd)
+        : ref.watch(workspacePrefsProvider.select((p) => (loaded: p.loaded, selected: p.selected)));
+    if (!prefs.loaded || (prefs.selected != null && cwd == null)) {
+      _visible = null;
+      if (!prefs.loaded || ref.watch(workspaceFilterPendingProvider)) return const AgentSessionSkeleton();
+      return EmptyView(
+        compact: true,
+        icon: AppIcons.folderOpen,
+        title: l10n.agentBackendHistoryFailed,
+        actionLabel: l10n.remoteWorkspaceAllChats,
+        onAction: showAll,
+      );
+    }
+    // The Host can filter by one exact cwd only. For a Windows folder with
+    // multiple spellings use the same catalog as the sheet, also on restart.
+    final offline = codex && ref.watch(_historySourceProvider) == null;
+    var historyCwd = offline || (paths != null && paths.length > 1) ? null : cwd;
+    if (codex && historyCwd != null) {
+      // A saved or browsed path may differ from the Host's exact spelling.
+      // Reuse a verified catalog if available, without starting a global read.
+      final catalog = ref.watch(agentSessionsProvider(null));
+      if (catalog.confirmed) {
+        final key = agentFolderKey(cwd);
+        if (catalog.sessions.any((s) => s.cwd != cwd && agentFolderKey(s.cwd) == key)) historyCwd = null;
+      }
+    }
+    final list = watchHistory(historyCwd);
+    var rows = ref.watch(agentSessionRowsProvider(historyCwd));
+    if (codex && cwd != null) {
+      final key = agentFolderKey(cwd);
+      rows = rows.where((row) => agentFolderKey(row.session.cwd) == key).toList();
+    }
+    final sessions = ref.read(agentSessionsProvider(historyCwd).notifier);
+    if (rows.isEmpty && (!list.loaded || list.refreshing) && !list.failed) return const AgentSessionSkeleton();
+
     return RefreshIndicator(
       onRefresh: sessions.refresh,
       child: ListView(
@@ -332,13 +506,16 @@ class _AgentSessionDrawerListState extends ConsumerState<AgentSessionDrawerList>
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
         children: [
           DrawerEyebrow(l10n.agentBackendHistoryTitle(label ?? backend)),
-          if (rows.isEmpty && list.failed)
+          if (list.failed)
+            AgentHistoryFailure(sessions: sessions, retained: list.loaded)
+          else if (cwd != null && rows.isEmpty)
             EmptyView(
               compact: true,
-              icon: AppIcons.offline,
-              title: l10n.agentBackendHistoryFailed,
-              actionLabel: l10n.commonRetry,
-              onAction: () => unawaited(sessions.refresh()),
+              icon: AppIcons.folderOpen,
+              title: l10n.shellWorkspaceNoChats,
+              message: l10n.shellWorkspaceNewChatsHint,
+              actionLabel: l10n.remoteWorkspaceAllChats,
+              onAction: showAll,
             )
           else if (rows.isEmpty)
             Padding(
@@ -348,13 +525,18 @@ class _AgentSessionDrawerListState extends ConsumerState<AgentSessionDrawerList>
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
               ),
             ),
+          if (cwd != null && rows.isNotEmpty)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton(onPressed: showAll, child: Text(l10n.remoteWorkspaceAllChats)),
+            ),
           for (final row in rows)
             AgentSessionTile(
               key: ValueKey(row.session.id),
               row: row,
               // Inside one folder every row would say the same.
               folder: cwd == null,
-              onTap: () {
+              onTap: !sessions.canRefresh ? null : () {
                 if (!row.current) unawaited(ref.read(agentChatProvider.notifier).resume(row.session));
                 widget.onClose();
               },
@@ -396,7 +578,7 @@ class AgentSessionTile extends StatelessWidget {
   const AgentSessionTile({super.key, required this.row, required this.onTap, this.folder = true});
 
   final AgentSessionRow row;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   /// Whether the second line names the folder.
   final bool folder;
@@ -411,7 +593,7 @@ class AgentSessionTile extends StatelessWidget {
     final shape = Squircle.border(AppShape.md);
     final title = agentSessionTitle(row.session, empty: l10n.commonNewChat);
     final detail = agentSessionDetail(row.session, folder: folder);
-    final tap = feelTap(onTap);
+    final tap = onTap == null ? null : feelTap(onTap!);
     final desktop = isDesktop;
     final dark = theme.brightness == Brightness.dark;
     return Semantics(

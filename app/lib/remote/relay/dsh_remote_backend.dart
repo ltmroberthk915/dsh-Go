@@ -24,6 +24,7 @@ import 'network_route.dart';
 class DshRemoteRelayBackend
     implements
         RelayBackend,
+        RelayHostResolver,
         RelayNetworkBackend,
         RelayPairingBackend,
         RelayMultiHostBackend,
@@ -36,6 +37,7 @@ class DshRemoteRelayBackend
     this.peerConnector,
     bool direct = true,
     Future<RemoteNetworkRoute> Function()? resolveNetworkRoute,
+    this.routeBusy,
     this._loadCompactHistory,
   }) : _resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute,
        account =
@@ -60,6 +62,7 @@ class DshRemoteRelayBackend
 
   final remote.RemoteAccount account;
   final Future<RemoteNetworkRoute> Function() _resolveRoute;
+  final bool Function(remote.RemoteTunnelCarrier)? routeBusy;
   final Future<bool> Function()? _loadCompactHistory;
   final _loggedSessions = Expando<bool>('logged remote network');
 
@@ -163,6 +166,17 @@ class DshRemoteRelayBackend
   });
 
   @override
+  Future<RelayHost?> resolveHost(String id) => _map(() async {
+    final host = await account.resolveHost(id);
+    if (host == null) {
+      _hosts.remove(id);
+      return null;
+    }
+    _hosts[id] = host;
+    return _host(host);
+  });
+
+  @override
   void approveHost(RelayHost host) {
     final fp = host.fingerprint;
     if (fp != null) _approved[host.id] = fp;
@@ -201,7 +215,10 @@ class DshRemoteRelayBackend
   bool reconnect(DshClient client) {
     final carrier = client.remoteCarrier;
     if (carrier == null || carrier.isClosed) return false;
-    carrier.reconnect();
+    // A resume can reach us between the new handshake and $events.ready.
+    // Reconnecting then would discard a live tunnel. The mux bounds the wait.
+    final session = carrier.session;
+    if (session == null || session.isClosed) carrier.reconnect();
     return true;
   }
 
@@ -211,6 +228,27 @@ class DshRemoteRelayBackend
     if (carrier == null) return Future.value(true);
     final session = carrier.session;
     final check = carrier.probe();
+    // A working RTC socket can keep using mobile data even after Wi-Fi
+    // becomes the default. Only reconsider a dial that excluded LAN. An
+    // ordinary Wi-Fi P2P fallback must survive every subsequent resume.
+    if (session != null && session.lanExcluded) {
+      return check.then((healthy) async {
+        if (!healthy || carrier.session != session || session.isClosed) return healthy;
+        // A resume can also be reading workspace settings. Give short reads
+        // time to finish without interrupting calls, transfers or terminals.
+        for (final delay in const [Duration.zero, Duration(seconds: 1), Duration(seconds: 3)]) {
+          if (delay != Duration.zero) await Future<void>.delayed(delay);
+          if (carrier.session != session || session.isClosed || carrier.isSuspended) break;
+          final route = await _resolveRoute();
+          if (route == RemoteNetworkRoute.remote) break;
+          if (route == RemoteNetworkRoute.unknown) continue;
+          if (carrier.session != session || session.isClosed || carrier.isSuspended) break;
+          if (routeBusy?.call(carrier) == true) continue;
+          if (carrier.reselectRouteIfIdle()) break;
+        }
+        return true;
+      });
+    }
     if (session == null || pathOf(client) != RelayPath.lan) return check;
 
     // Android can leave the previous LAN peer open after switching to cellular.
@@ -308,7 +346,7 @@ class DshRemoteRelayBackend
   Future<DshClient> connectHost(RelayHost host, {RelayStateCallback? onState}) => _map(() async {
     var target = _hosts[host.id];
     if (target == null) {
-      await listHosts();
+      await resolveHost(host.id);
       target = _hosts[host.id];
     }
     if (target == null) {

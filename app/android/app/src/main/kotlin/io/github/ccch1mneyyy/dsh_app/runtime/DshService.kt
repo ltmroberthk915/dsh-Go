@@ -18,8 +18,10 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.TASK_LOG_TAG
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneNotificationMarker
 
@@ -146,6 +148,11 @@ class DshService : Service() {
         // A newer accepted command may still be waiting for onStartCommand, including a no-op stop.
         if (!running && installSink == null) stopSelf(startId)
         return if (running && installSink == null && controller.canRecreateService()) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TASK_LOG_TAG, "local.onTaskRemoved")
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

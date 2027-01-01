@@ -121,11 +121,17 @@ class _AgentRemoteChannel {
       }
     }, onError: lost, onDone: () => lost(const DshTransportException('agent link ended')), cancelOnError: true);
     _linkWatch = watch;
-    _abortLink = () => lost(const DshClosedException('agent channel closed'));
+    // This probe precedes request(), so its first frame needs its own deadline.
+    final deadline = Timer(const Duration(seconds: 90), () => lost(const DshTransportException('agent link timed out')));
+    _abortLink = () {
+      deadline.cancel();
+      lost(const DshClosedException('agent channel closed'));
+    };
     final String? host;
     try {
       host = await answer.future;
     } finally {
+      deadline.cancel();
       _abortLink = null;
     }
     if (host == null) {

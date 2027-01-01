@@ -24,8 +24,12 @@ import 'read_list_identity.dart';
 import 'reply_versions_state.dart';
 import 'session_attention_state.dart';
 import 'session_created_state.dart';
+import 'session_search.dart' show folderLabel;
 import 'sessions_state.dart';
+import 'workspace_sessions.dart';
 import 'workspaces_state.dart';
+
+export 'workspace_sessions.dart' show isExternalColdSession, sameWorkspacePath;
 
 // ── Folders ──────────────────────────────────────────────────────────────────
 
@@ -515,63 +519,6 @@ class DrawerScope {
   final String? workspaceLabel;
 }
 
-/// Matches two absolute directory paths for workspace membership, normalizing
-/// trailing separators and Windows drive/UNC slash & case conventions.
-bool sameWorkspacePath(String a, String b) {
-  final left = _normalizeWorkspacePath(a);
-  final right = _normalizeWorkspacePath(b);
-  return left != null && left == right;
-}
-
-String? _normalizeWorkspacePath(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) return null;
-  final isWindowsDrive =
-      trimmed.length >= 3 &&
-      _isAsciiLetter(trimmed.codeUnitAt(0)) &&
-      trimmed.codeUnitAt(1) == 0x3A && // ':'
-      (trimmed.codeUnitAt(2) == 0x5C || trimmed.codeUnitAt(2) == 0x2F);
-  final isUnc = trimmed.startsWith(r'\\') || trimmed.startsWith('//');
-  if (isWindowsDrive || isUnc) {
-    var normalized = trimmed.replaceAll('/', r'\');
-    if (isWindowsDrive) {
-      while (normalized.length > 3 && normalized.endsWith(r'\')) {
-        normalized = normalized.substring(0, normalized.length - 1);
-      }
-    } else {
-      while (normalized.length > 2 && normalized.endsWith(r'\')) {
-        normalized = normalized.substring(0, normalized.length - 1);
-      }
-    }
-    return normalized.toLowerCase();
-  }
-  if (trimmed.startsWith('/')) {
-    var normalized = trimmed;
-    while (normalized.length > 1 && normalized.endsWith('/')) {
-      normalized = normalized.substring(0, normalized.length - 1);
-    }
-    return normalized;
-  }
-  return null;
-}
-
-bool _isAsciiLetter(int code) => (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A);
-
-/// True when `session/list` returned a cold row with no projections at all —
-/// the signature of a session written by another DSH process (such as DSH
-/// Desktop) after this `dsh web` loaded its startup caches.
-bool isExternalColdSession(SessionSummary s) =>
-    !s.agentAvailable && s.projectionsKind == null && s.projections.asOfSeq < 0 && s.raw['projections'] == null;
-
-/// Remembers externally-created cold session ids per connection so opening one
-/// in DSH Go (which activates `sequenced` projections without mutating the
-/// stale `workspace/follow` snapshot) does not make it vanish from its workspace.
-final _externalUnindexedProvider = Provider<Set<String>>((ref) {
-  ref.watch(readListIdentityProvider);
-  ref.watch(readListLiveConnectionProvider);
-  return <String>{};
-});
-
 /// Null until the list (and a selected workspace's members) have arrived.
 final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   final sessions = ref.watch(sessionsProvider);
@@ -584,7 +531,9 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   final registry = ref.watch(workspacesProvider);
   final registryCurrent = cache.current(registry, identity, connection?.client);
   final workspace = ref.watch(selectedWorkspaceProvider);
-  final key = prefs.loaded
+  final directory = prefs.directory;
+  // A directory filter must never admit the cached all-conversations projection.
+  final key = prefs.loaded && directory == null
       ? readListKey(identity, ReadListKind.sessions, prefs.selected == null ? 'all' : 'workspace:${prefs.selected}')
       : null;
   final validSource = all != null && cache.current(all, identity, connection?.client);
@@ -596,7 +545,9 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       ? ReadListStatus.offline
       : ReadListStatus.updating;
   final pending = ref.watch(workspaceFilterPendingProvider);
-  final workspaceKnown = prefs.selected == null || registryCurrent && registry.ready && workspace != null;
+  final workspaceKnown = directory != null
+      ? registryCurrent && registry.ready
+      : prefs.selected == null || registryCurrent && registry.ready && workspace != null;
   if (!validSource || pending || !workspaceKnown || cache.origin(all) != null && !prefs.loaded) {
     final cached = cache.get<CachedSessions>(key);
     if (cached == null) return null;
@@ -618,28 +569,13 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       workspaceLabel: cached.workspaceLabel,
     );
   }
-  // A workspace is selected but its members haven't arrived: wait rather
-  // than flash every conversation.
-  final externalUnindexed = ref.watch(_externalUnindexedProvider);
-  for (final s in all) {
-    if (isExternalColdSession(s)) externalUnindexed.add(s.sessionId);
-  }
-  final members = workspace?.sessionIds.toSet();
-  final claimed = workspace == null
-      ? const <String>{}
-      : {for (final w in registry.workspaces) ...w.sessionIds};
-  final archived = registryCurrent && registry.ready ? registry.archivedSessionIds.toSet() : const <String>{};
-  final inScope = [
-    for (final s in all)
-      if (!archived.contains(s.sessionId) &&
-          (members == null ||
-              members.contains(s.sessionId) ||
-              (!claimed.contains(s.sessionId) &&
-                  externalUnindexed.contains(s.sessionId) &&
-                  s.cwd != null &&
-                  sameWorkspacePath(s.cwd!, workspace!.path))))
-        s,
-  ];
+  final visible = ref.watch(workspaceSessionsProvider);
+  if (visible == null) return null;
+  final inScope = directory != null
+      ? visible.unassigned[directoryKey(directory)] ?? const <SessionSummary>[]
+      : workspace == null
+      ? visible.all
+      : visible.groups[workspace.workspaceId]!;
   final botOwned = ref.watch(dsBotOwnedSessionsProvider);
   final result = DrawerScope(
     sessions: [
@@ -650,10 +586,12 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
       for (final s in inScope)
         if (botOwned.contains(s.sessionId)) s,
     ],
-    scoped: workspace != null,
+    scoped: workspace != null || directory != null,
     readOnly: readOnly,
     status: readOnly ? status : ReadListStatus.current,
-    workspaceLabel: workspace == null
+    workspaceLabel: directory != null
+        ? folderLabel(directory) ?? appL10n.commonNotSet
+        : workspace == null
         ? null
         : workspace.title.trim().isNotEmpty
         ? workspace.title.trim()
@@ -661,7 +599,7 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   );
   // A workspace baseline also supplies the archived set. Do not cache a
   // partial pre-baseline session list or an unconfirmed membership.
-  if (!result.readOnly && registry.ready && registryCurrent) {
+  if (directory == null && !result.readOnly && registry.ready && registryCurrent) {
     final version = workspace == null ? null : readWorkspaceVersion(workspace);
     if (workspace != null && version == null ||
         result.sessions.length + result.bots.length > ReadListData.maxRows ||

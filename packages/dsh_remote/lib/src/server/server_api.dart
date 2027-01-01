@@ -494,29 +494,36 @@ class RemoteServerApi {
 
   /// `GET /api/v1/devices/{id}`: descriptor with the identity key.
   Future<AuthorizedPeer> device(String accessToken, String deviceId) async {
-    final item = asMap(await _request('GET', '/api/v1/devices/${Uri.encodeComponent(deviceId)}', bearer: accessToken));
+    final path = '/api/v1/devices/${Uri.encodeComponent(deviceId)}';
+    const fresh = {'Cache-Control': 'no-cache, no-store'};
+    final item = asMap(await _request('GET', path, bearer: accessToken, headers: fresh));
     final role = item?['role'];
     if (item == null ||
         (role != 'host' && role != 'client') ||
-        (asString(item['deviceId']) ?? '').isEmpty ||
+        deviceId.isEmpty ||
+        item['deviceId'] != deviceId ||
         (asString(item['name']) ?? '').isEmpty ||
         asString(item['platform']) == null ||
         (asString(item['identityKey']) ?? '').isEmpty ||
         (asString(item['membershipId']) ?? '').isEmpty) {
       throw const RemoteApiException('INVALID_MESSAGE', 'The server returned an invalid peer descriptor.');
     }
-    // Older deployments inline presence; newer Servers expose it separately.
-    // Absence is not an offline verdict. Never downgrade authentication or
-    // malformed responses to an offline Host.
+    // A descriptor can still say offline after the Host has returned.
+    // Confirm a negative with the same authorized presence endpoint used
+    // when online is omitted. Only legacy Servers lack this endpoint.
     Map<String, Object?> presence = item;
-    if (item['online'] is! bool) {
-      final value = asMap(
-        await _request('GET', '/api/v1/devices/${Uri.encodeComponent(deviceId)}/presence', bearer: accessToken),
-      );
-      if (value == null || value['online'] is! bool || (value['deviceId'] != null && value['deviceId'] != deviceId)) {
-        throw const RemoteApiException('INVALID_MESSAGE', 'The server returned invalid device presence.');
+    if (item['online'] is! bool || item['online'] == false) {
+      try {
+        final value = asMap(await _request('GET', '$path/presence', bearer: accessToken, headers: fresh));
+        if (value == null || value['online'] is! bool || (value['deviceId'] != null && value['deviceId'] != deviceId)) {
+          throw const RemoteApiException('INVALID_MESSAGE', 'The server returned invalid device presence.');
+        }
+        presence = value;
+      } on RemoteApiException catch (error) {
+        final legacy = (error.status == 404 || error.status == 405) &&
+            (error.code == 'METHOD_NOT_FOUND' || error.code == 'NOT_FOUND');
+        if (!legacy || item['online'] != false) rethrow;
       }
-      presence = value;
     }
     final lastSeen = asInt(presence['lastSeenAt']);
     return AuthorizedPeer(
@@ -714,7 +721,9 @@ class RemoteServerApi {
       429 => 'RATE_LIMITED',
       405 => 'METHOD_NOT_FOUND',
       404
-          when (path.startsWith('/api/v1/routing/hosts/') || path.startsWith('/api/v1/device-memberships/')) &&
+          when (path.startsWith('/api/v1/routing/hosts/') ||
+                  path.startsWith('/api/v1/device-memberships/') ||
+                  path.startsWith('/api/v1/devices/') && path.endsWith('/presence')) &&
               (serverCode == null || serverCode.isEmpty) =>
         'NOT_FOUND',
       _ => serverCode ?? _statusCode(status),

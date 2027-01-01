@@ -1454,26 +1454,31 @@ extension AgentBackendsApi on DshClient {
   }
 
   Future<List<AgentSessionSummary>> agentBackendSessions(String backend, {String? cwd, String lang = 'zh'}) async {
+    final Object? result;
     if (carrier is! DshHttpCarrier) {
-      final result = asMapOrEmpty(
-        await _agentRemoteCall(this, {
-          'op': 'sessions',
-          'backend': backend,
-          'cwd': ?cwd,
-          'lang': lang,
-        }, const Duration(seconds: 45)),
+      result = await _agentRemoteCall(this, {
+        'op': 'sessions',
+        'backend': backend,
+        'cwd': ?cwd,
+        'lang': lang,
+      }, const Duration(seconds: 45));
+    } else {
+      const path = '$agentBackendsPath/sessions';
+      final response = await (await _agentConnection()).get(
+        path,
+        query: {'backend': backend, 'cwd': ?cwd, 'lang': lang},
+        timeout: const Duration(seconds: 45),
       );
-      return asListOrEmpty(result['sessions']).map(AgentSessionSummary.fromJson).toList(growable: false);
+      result = response.statusCode == 200 ? tryDecodeJson(response.text) : _agentJson(path, response);
     }
-    const path = '$agentBackendsPath/sessions';
-    final response = await (await _agentConnection()).get(
-      path,
-      query: {'backend': backend, 'cwd': ?cwd, 'lang': lang},
-      timeout: const Duration(seconds: 45),
-    );
-    return asListOrEmpty(
-      asMapOrEmpty(_agentJson(path, response))['sessions'],
-    ).map(AgentSessionSummary.fromJson).toList(growable: false);
+    // Only a complete catalog can replace the last successful drawer snapshot.
+    final rows = asList(asMap(result)?['sessions']);
+    if (rows == null) throw const DshProtocolException('Expected an agent sessions list');
+    return rows.map((row) {
+      final session = AgentSessionSummary.fromJson(row);
+      if (session.id.trim().isEmpty) throw const DshProtocolException('Missing agent session id');
+      return session;
+    }).toList(growable: false);
   }
 
   /// An image an agent event carries (see `AgentImage`).

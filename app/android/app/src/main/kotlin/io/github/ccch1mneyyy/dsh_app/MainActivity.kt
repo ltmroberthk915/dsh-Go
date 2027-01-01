@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -27,6 +28,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.github.ccch1mneyyy.dsh_app.companion.CompanionAssistant
 import io.github.ccch1mneyyy.dsh_app.launch.LaunchScreen
 import io.github.ccch1mneyyy.dsh_app.launch.LaunchThemeSync
+import io.github.ccch1mneyyy.dsh_app.notify.ChatNotifier
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.remote.RemoteBackgroundService
 import io.github.ccch1mneyyy.dsh_app.runtime.AndroidBackgroundProtection
@@ -35,7 +37,20 @@ import io.github.ccch1mneyyy.dsh_app.text.CachedTextActions
 import java.lang.ref.WeakReference
 import java.util.TimeZone
 
+internal const val TASK_LOG_TAG = "DshTask"
+
+// MainActivity is exported. Never log raw actions, URIs or extras. Only NotifyPlugin can confirm a tap.
+internal fun taskLaunchKind(action: String?, flags: Int): String = when {
+    flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 -> "history"
+    action == Intent.ACTION_MAIN -> "main"
+    action == ChatNotifier.ACTION_OPEN -> "sessionAction"
+    action == null -> "plain"
+    else -> "other"
+}
+
 class MainActivity : FlutterActivity() {
+    // The task may be gone by onDestroy, and an idle app may have no service to receive onTaskRemoved.
+    private var launchTaskId = -1
     private var appChannel: MethodChannel? = null
     private val assistantMain = Handler(Looper.getMainLooper())
     private var assistantYield: MethodChannel.Result? = null
@@ -62,6 +77,8 @@ class MainActivity : FlutterActivity() {
         packageManager.getActivityInfo(ComponentName(this, MainActivity::class.java), PackageManager.GET_META_DATA).metaData
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        launchTaskId = taskId
+        Log.i(TASK_LOG_TAG, "onCreate task=$launchTaskId kind=${taskLaunchKind(intent.action, intent.flags)} restored=${savedInstanceState != null}")
         // 「打开 App 时自动启动」: DSH boots while Flutter starts, not after its first frame.
         LaunchStart.onActivityCreate(this)
         // 启动画面: the first activity of a cold start hands the system's launch window to Dart's.
@@ -90,6 +107,16 @@ class MainActivity : FlutterActivity() {
         LaunchThemeSync.syncAsync(this, preReadVariant = launchVariant)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        Log.i(TASK_LOG_TAG, "onNewIntent task=$launchTaskId kind=${taskLaunchKind(intent.action, intent.flags)}")
+        super.onNewIntent(intent)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        Log.i(TASK_LOG_TAG, "onDestroy task=$launchTaskId finishing=$isFinishing config=$isChangingConfigurations")
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         cachedMaxMode = null
@@ -100,6 +127,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onStart() {
+        Log.i(TASK_LOG_TAG, "onStart task=$launchTaskId")
         startedCount++
         super.onStart()
         RemoteBackgroundService.onHostStarted(applicationContext)
@@ -107,6 +135,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onStop() {
+        Log.i(TASK_LOG_TAG, "onStop task=$launchTaskId")
         startedCount = (startedCount - 1).coerceAtLeast(0)
         RemoteBackgroundService.onHostStopped()
         AndroidBackgroundProtection.get(this).setAppVisible(false)

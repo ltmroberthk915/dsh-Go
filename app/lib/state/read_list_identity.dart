@@ -96,6 +96,13 @@ final _readListMuxProvider = StreamProvider.autoDispose.family<_ReadListMux, Dsh
   }),
 );
 
+/// A reconnect may keep the client. Use the current sample even before the
+/// stream's first event, so attaching a listener doesn't trigger a second read.
+({DshConnectionState state, MuxGeneration? generation}) watchReadListMux(Ref ref, DshClient client) {
+  ref.watch(_readListMuxProvider(client));
+  return (state: client.mux.state, generation: client.mux.generation);
+}
+
 /// A previous connection carried through AsyncLoading is not a live source.
 /// In particular, an unknown SSH selection can fall back to the local engine
 /// in activeConnectionProvider; that fallback never qualifies for this cache.

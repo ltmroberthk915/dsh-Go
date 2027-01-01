@@ -18,6 +18,7 @@ import 'agent_settings_state.dart';
 import 'agent_transcript_cache.dart';
 import 'attachments.dart' show DraftAttachment, withUploadedFiles;
 import 'chat_state.dart' show PendingPrompt, SendMode;
+import 'codex_workspaces.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'sessions_state.dart';
@@ -68,7 +69,8 @@ class StartupAgentController extends Notifier<String?> {
   }
 
   Future<void> set(String? startupId) async {
-    ++_seq;
+    final seq = ++_seq;
+    final host = ref.read(activeHostProvider);
     final key = _key;
     final clean = (startupId == null || startupId.isEmpty) ? null : startupId;
     state = clean;
@@ -82,16 +84,10 @@ class StartupAgentController extends Notifier<String?> {
       clean == null ? await prefs.remove(key) : await prefs.setString(key, clean);
       // When switching back to "follow last used", persist the currently active engine
       // so the next launch returns here instead of an older pre-override choice.
-      if (clean == null && ref.mounted) {
+      if (clean == null && ref.mounted && _seq == seq && ref.read(activeHostProvider) == host) {
         final active = ref.read(agentBackendChoiceProvider);
-        final choiceKey = AgentBackendChoiceController.keyFor(ref.read(activeHostProvider));
-        if (active == null) {
-          AgentBackendChoiceController._initialChoices.remove(choiceKey);
-          await prefs.remove(choiceKey);
-        } else {
-          AgentBackendChoiceController._initialChoices[choiceKey] = active;
-          await prefs.setString(choiceKey, active);
-        }
+        final choiceKey = AgentBackendChoiceController.keyFor(host);
+        await ref.read(agentBackendChoiceProvider.notifier)._persistLastUsed(choiceKey, active);
       }
     } catch (_) {}
   }
@@ -159,8 +155,8 @@ class AgentBackendChoiceController extends Notifier<String?> {
     final key = keyFor(host);
     final startupKey = StartupAgentController.keyFor(host);
     _key = key;
-    final applyStartup = _appliedStartupKeys.add(startupKey);
     if (_preloadedHosts.contains(host)) {
+      final applyStartup = _appliedStartupKeys.add(startupKey);
       final lastUsed = _initialChoices[key];
       final startup = applyStartup ? _initialStartups[startupKey] : null;
       final resolved = applyStartup ? resolveInitialChoice(startup: startup, lastUsed: lastUsed) : lastUsed;
@@ -169,7 +165,7 @@ class AgentBackendChoiceController extends Notifier<String?> {
       }
       return resolved;
     }
-    unawaited(_load(key, startupKey, applyStartup, ++_seq));
+    unawaited(_load(key, startupKey, ++_seq));
     return null;
   }
 
@@ -181,15 +177,19 @@ class AgentBackendChoiceController extends Notifier<String?> {
     }
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (prefs.getString(key) == backendId) return;
       backendId == null ? await prefs.remove(key) : await prefs.setString(key, backendId);
     } catch (_) {}
   }
 
-  Future<void> _load(String key, String startupKey, bool applyStartup, int seq) async {
+  Future<void> _load(String key, String startupKey, int seq) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!ref.mounted || _key != key || _seq != seq) return;
       final lastUsed = prefs.getString(key);
       final cleanLast = (lastUsed == null || lastUsed.isEmpty) ? null : lastUsed;
+      // Leaving before the read completes must not consume this host's startup choice.
+      final applyStartup = _appliedStartupKeys.add(startupKey);
       final rawStartup = applyStartup ? prefs.getString(startupKey) : null;
       final cleanStartup = (rawStartup == null || rawStartup.isEmpty) ? null : rawStartup;
       final resolved = applyStartup
@@ -207,16 +207,9 @@ class AgentBackendChoiceController extends Notifier<String?> {
   Future<void> select(String? backendId) async {
     ++_seq;
     final key = _key;
+    _appliedStartupKeys.add(StartupAgentController.keyFor(ref.read(activeHostProvider)));
     state = backendId;
-    if (backendId == null) {
-      _initialChoices.remove(key);
-    } else {
-      _initialChoices[key] = backendId;
-    }
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      backendId == null ? await prefs.remove(key) : await prefs.setString(key, backendId);
-    } catch (_) {}
+    await _persistLastUsed(key, backendId);
   }
 }
 
@@ -274,8 +267,8 @@ final activeHostHasNativeDshProvider = Provider<bool>((ref) {
 /// agents or is still connecting (avoiding a cold-start DSH flash).
 final activeAgentBackendProvider = Provider<String?>((ref) {
   final choice = ref.watch(agentBackendChoiceProvider);
-  final connection = ref.watch(agentBackendsConnectionProvider);
   if (choice != null) {
+    final connection = ref.watch(agentBackendsConnectionProvider);
     if (connection == null) return choice;
     return connection.client.canReachAgentBackends ? choice : null;
   }
@@ -283,6 +276,7 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
   if (host.kind != HostKind.ssh) return null;
   final agentsOnly = ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.dshMode == SshDshMode.none));
   if (!agentsOnly) return null;
+  final connection = ref.watch(agentBackendsConnectionProvider);
   if (connection != null && !connection.client.canReachAgentBackends) return null;
   final backends = ref.watch(agentBackendsProvider.select((s) => s.value?.backends));
   if (backends != null) {
@@ -294,11 +288,17 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
   return ref.watch(knownAgentsProvider).firstOrNull?.id;
 });
 
-/// The folder a new agent session starts in: the drawer's workspace, else the
-/// Host's default (null: the Host's home).
+final agentWorkspaceCwdProvider = Provider<String?>((ref) {
+  if (ref.watch(activeAgentBackendProvider) == 'codex') {
+    return ref.watch(codexWorkspaceProvider).asData?.value.firstOrNull;
+  }
+  return ref.watch(selectedWorkspaceProvider)?.path;
+});
+
+/// A new chat starts in the selected folder or the Host's default.
 final agentNewChatCwdProvider = Provider<String?>((ref) {
-  final workspace = ref.watch(selectedWorkspaceProvider);
-  if (workspace != null) return workspace.path;
+  final cwd = ref.watch(agentWorkspaceCwdProvider);
+  if (cwd != null) return cwd;
   // On this computer the connection has no working directory; avoid triggering
   // ComputerLink.open() (and dsh web boot) from an external agent's empty state.
   if (ref.watch(activeHostProvider).isThisComputer) return null;
@@ -965,6 +965,9 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   void _foreground() {
     _cancelPark();
+    // A watch started before detaching can still be in flight. Its failure
+    // must be allowed to retry even when _reattach reuses that same future.
+    if (!state.connected) _parked = false;
     if (_flushOnResume) state = _view(stopping: state.stopping && _transcript.running);
     // The transport stayed connected after the refusal. A normal _reattach
     // would short-circuit, leaving the saved conversation asleep forever.
@@ -1109,6 +1112,8 @@ class AgentChatController extends Notifier<AgentChatView> {
 
   /// Opens a new session, set up as the agent's settings choose for new chats.
   Future<void> _create(AgentChannel channel, int generation) async {
+    if (_backend == 'codex') await ref.read(codexWorkspaceProvider.future);
+    if (!ref.mounted || generation != _generation) throw const _Superseded();
     final defaults = await readAgentChatDefaults(_host, _backend);
     if (!ref.mounted || !identical(channel, _channel) || generation != _generation) throw const _Superseded();
     final attachment = await channel.create(_backend, cwd: _cwd(), lang: _lang, mode: defaults.mode);

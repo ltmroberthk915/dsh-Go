@@ -34,7 +34,7 @@ enum WorkspacesStatus {
   loading,
   ready,
 
-  /// The host refused `workspace/follow` before any baseline.
+  /// The host stopped following, refused the request or never sent a baseline.
   failed,
 }
 
@@ -89,39 +89,93 @@ class WorkspacesController extends Notifier<WorkspacesState> {
   final Set<String> _removed = {};
   DshClient? _client;
   ReadListIdentity? _identity;
+  int _follow = 0;
+
+  void _reset() {
+    _follow++;
+    _client = null;
+    _rows.clear();
+    _order = const [];
+    _removed.clear();
+  }
+
+  // A reconnect can reuse the client and an automatic retry reuses the Ref.
+  // Neither an old stream nor a late unary reply may update a new registry.
+  bool Function() _captureFollow() {
+    final owner = ref;
+    final follow = _follow;
+    return () => owner.mounted && follow == _follow;
+  }
+
+  static bool _retryable(Object error) {
+    if (error is DshTransportException || error is DshCarrierLostException || error is TimeoutException) return true;
+    return error is DshRemoteException &&
+        const {'RPC_TIMEOUT', 'gateway/timeout', 'gateway/unavailable', 'gateway/internal'}.contains(error.code);
+  }
 
   @override
   WorkspacesState build() {
     final r = ref;
-    _rows.clear();
-    _order = const [];
-    _removed.clear();
+    _reset();
     final conn = r.watch(readListLiveConnectionProvider);
-    _client = conn?.client;
     _identity = conn == null ? null : r.watch(readListIdentityProvider);
     if (conn == null) return const WorkspacesState();
-    final sub = conn.client.watchWorkspaces().listen(
-      (update) {
-        if (r.mounted) _onFrame(update);
-      },
-      onError: (Object _) {
-        if (r.mounted && !state.ready) state = state.copyWith(status: WorkspacesStatus.failed);
-      },
-    );
-    ref.onDispose(() => unawaited(sub.cancel()));
+
+    StreamSubscription<WorkspaceUpdate>? sub;
+    Timer? timer;
+    r.onDispose(() {
+      _reset();
+      timer?.cancel();
+      unawaited(sub?.cancel());
+    });
+
+    void follow({bool retry = false}) {
+      final current = _captureFollow();
+      void fail({required bool transient}) {
+        if (!current()) return;
+        _reset();
+        timer?.cancel();
+        unawaited(sub?.cancel());
+        sub = null;
+        // One automatic retry. Explicit invalidation or a new source always
+        // starts fresh, and a refusal never triggers background retries.
+        if (transient && !retry) {
+          timer = Timer(const Duration(seconds: 1), () {
+            if (r.mounted) follow(retry: true);
+          });
+        }
+        state = const WorkspacesState(status: WorkspacesStatus.failed);
+      }
+
+      // Only the initial snapshot has a deadline. An idle registry can be
+      // silent indefinitely, and a delta alone cannot establish its contents.
+      timer = Timer(const Duration(seconds: 6), () => fail(transient: true));
+      sub = conn.client.watchWorkspaces().listen(
+        (update) {
+          if (!current()) return;
+          final full = update is WorkspaceBaseline ? update : workspaceReplaceFrame(update);
+          if (full != null) {
+            timer?.cancel();
+            _client = conn.client;
+            _rows
+              ..clear()
+              ..addEntries(full.workspaces.map((w) => MapEntry(w.workspaceId, w)));
+            _order = [for (final w in full.workspaces) w.workspaceId];
+            _emit(status: WorkspacesStatus.ready, pinned: full.pinnedSessionIds, archived: full.archivedSessionIds);
+          } else if (_client != null) {
+            _onDelta(update);
+          }
+        },
+        onError: (Object error) => fail(transient: _retryable(error)),
+        onDone: () => fail(transient: true),
+      );
+    }
+
+    follow();
     return const WorkspacesState(status: WorkspacesStatus.loading);
   }
 
-  void _onFrame(WorkspaceUpdate update) {
-    final full = update is WorkspaceBaseline ? update : workspaceReplaceFrame(update);
-    if (full != null) {
-      _rows
-        ..clear()
-        ..addEntries(full.workspaces.map((w) => MapEntry(w.workspaceId, w)));
-      _order = [for (final w in full.workspaces) w.workspaceId];
-      _emit(status: WorkspacesStatus.ready, pinned: full.pinnedSessionIds, archived: full.archivedSessionIds);
-      return;
-    }
+  void _onDelta(WorkspaceUpdate update) {
     switch (update) {
       case WorkspaceUpsert(:final workspace):
         _upsert(workspace, fromStream: true);
@@ -181,9 +235,9 @@ class WorkspacesController extends Notifier<WorkspacesState> {
   /// Registers [path] (an existing absolute folder) or returns the workspace
   /// that already has it.
   Future<Workspace> add(String path) async {
-    final r = ref;
+    final current = _captureFollow();
     final result = await _requireClient.createWorkspace(path);
-    if (!r.mounted) return result.workspace;
+    if (!current()) return result.workspace;
     _removed.remove(result.workspace.workspaceId);
     _upsert(result.workspace);
     _emit();
@@ -191,9 +245,9 @@ class WorkspacesController extends Notifier<WorkspacesState> {
   }
 
   Future<Workspace> rename(String workspaceId, String title) async {
-    final r = ref;
+    final current = _captureFollow();
     final w = await _requireClient.renameWorkspace(workspaceId, title);
-    if (!r.mounted) return w;
+    if (!current()) return w;
     _upsert(w);
     _emit();
     return w;
@@ -201,24 +255,24 @@ class WorkspacesController extends Notifier<WorkspacesState> {
 
   /// Unregisters a workspace; its folder and conversations stay.
   Future<void> remove(String workspaceId) async {
-    final r = ref;
+    final current = _captureFollow();
     await _requireClient.deleteWorkspace(workspaceId);
-    if (!r.mounted) return;
+    if (!current()) return;
     _drop(workspaceId);
     _emit();
     await ref.read(workspacePrefsProvider.notifier).forget(workspaceId);
   }
 
   Future<void> pinSession(String sessionId) async {
-    final r = ref;
+    final current = _captureFollow();
     final pinned = await _requireClient.pinSession(sessionId);
-    if (r.mounted) _emit(pinned: pinned);
+    if (current()) _emit(pinned: pinned);
   }
 
   Future<void> unpinSession(String sessionId) async {
-    final r = ref;
+    final current = _captureFollow();
     final pinned = await _requireClient.unpinSession(sessionId);
-    if (r.mounted) _emit(pinned: pinned);
+    if (current()) _emit(pinned: pinned);
   }
 }
 
@@ -230,6 +284,7 @@ class WorkspacePrefs {
   const WorkspacePrefs({
     this.loaded = false,
     this.selected,
+    this.directory,
     this.pinned = const [],
     this.groups = const {},
     this.recent = const [],
@@ -258,6 +313,10 @@ class WorkspacePrefs {
   /// The workspace the drawer shows; null is 全部对话.
   final String? selected;
 
+  /// A temporary view of unassigned chats. It never becomes a workspace ID
+  /// or a remembered directory for creating a session.
+  final String? directory;
+
   /// Pinned workspace ids, most recently pinned first.
   final List<String> pinned;
 
@@ -273,12 +332,14 @@ class WorkspacePrefs {
 
   WorkspacePrefs copyWith({
     String? Function()? selected,
+    String? Function()? directory,
     List<String>? pinned,
     Map<String, String>? groups,
     List<String>? recent,
   }) => WorkspacePrefs(
     loaded: loaded,
     selected: selected == null ? this.selected : selected(),
+    directory: directory == null ? this.directory : directory(),
     pinned: pinned ?? this.pinned,
     groups: groups ?? this.groups,
     recent: recent ?? this.recent,
@@ -374,7 +435,11 @@ class WorkspacePrefsController extends Notifier<WorkspacePrefs> {
 
   /// Shows [workspaceId]'s conversations in the drawer (null: all) and starts
   /// new conversations there.
-  Future<void> select(String? workspaceId) => _save(state.copyWith(selected: () => workspaceId));
+  Future<void> select(String? workspaceId) =>
+      _save(state.copyWith(selected: () => workspaceId, directory: () => null));
+
+  Future<void> filterDirectory(String path) =>
+      _save(state.copyWith(selected: () => null, directory: () => path));
 
   Future<void> setPinned(String workspaceId, bool pinned) => _save(
     state.copyWith(
@@ -436,7 +501,7 @@ final workspaceFilterPendingProvider = Provider<bool>((ref) {
   final prefs = ref.watch(workspacePrefsProvider);
   final status = ref.watch(workspacesProvider.select((s) => s.status));
   if (!prefs.loaded) return status != WorkspacesStatus.offline;
-  return prefs.selected != null && status == WorkspacesStatus.loading;
+  return (prefs.selected != null || prefs.directory != null) && status == WorkspacesStatus.loading;
 });
 
 enum WorkspaceSectionKind { pinned, group, rest }
@@ -509,13 +574,6 @@ String workspaceTitle(Workspace w) {
   return parts.isEmpty ? w.path : parts.last;
 }
 
-/// Conversations of [w] among [visible] (the drawer's list: no archived,
-/// blank or subagent conversations).
-int workspaceConversationCount(Workspace w, Iterable<String> visible) {
-  final members = w.sessionIds.toSet();
-  return visible.where(members.contains).length;
-}
-
 /// The workspace used last: the one whose conversation moved most recently,
 /// else the one created last. The official client's `recentWorkspace`.
 Workspace? recentWorkspace(List<Workspace> workspaces, Iterable<SessionSummary> sessions) {
@@ -543,6 +601,11 @@ Future<String?> workspaceForNewSession(Ref ref) async {
   final selected = await ref.read(workspacePrefsProvider.notifier).selection();
   if (selected == null) return null;
   final registry = ref.read(workspacesProvider);
+  // Keep the phone's selection for recovery without writing to a directory
+  // from a failed follow. A first connection can still validate it on create.
+  if (registry.status == WorkspacesStatus.failed || registry.status == WorkspacesStatus.offline) {
+    throw const DshTransportException('workspace/follow unavailable');
+  }
   return registry.ready ? registry.byId(selected)?.workspaceId : selected;
 }
 

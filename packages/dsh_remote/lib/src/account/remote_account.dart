@@ -1063,11 +1063,18 @@ class RemoteAccount {
 
   /// Hosts on this account with presence, versions and pin status. Fetches
   /// every Host's descriptor (identity key) in parallel.
-  Future<List<RemoteHost>> listHosts() => _guard(() async {
+  Future<List<RemoteHost>> listHosts() => _listHosts();
+
+  /// Refresh membership and presence for a single dial. A stale or slow
+  /// descriptor for a different host must not prevent this host from opening.
+  Future<RemoteHost?> resolveHost(String id) async => (await _listHosts(hostId: id)).firstOrNull;
+
+  Future<List<RemoteHost>> _listHosts({String? hostId}) => _guard(() async {
     final listings = await _withToken(api.listHosts);
+    final targets = hostId == null ? listings : listings.where((host) => host.deviceId == hostId);
     final pins = await _loadPins();
     return Future.wait(
-      listings.map((listing) async {
+      targets.map((listing) async {
         final peer = await _withToken((token) => api.device(token, listing.deviceId));
         final pin = pins[listing.deviceId];
         final key = peer.role == 'host' && identityKeyPattern.hasMatch(peer.identityKey) ? peer.identityKey : null;
@@ -1536,6 +1543,7 @@ class RemoteAccount {
         hasDsh: hasDsh,
         gatewayId: gatewayId,
         transport: transport.mode.name,
+        lanExcluded: route.lanExcluded,
         networkDiagnostics: snapshot(),
         inspectNetwork: () async {
           if (transport is WebRtcTransport) await transport.inspectNetwork();
@@ -1587,6 +1595,7 @@ class RemoteAccount {
       // Native connectivity can be unavailable during startup.
     }
     preferred = [...preferred.where((p) => p != RemoteTransportMode.relay), RemoteTransportMode.relay];
+    route.lanExcluded = !preferred.contains(RemoteTransportMode.lan);
     final hintKey = preferred.map((p) => p.name).join(',');
     final oldHint = _networkHints[hostId];
     _networkHints[hostId] = hintKey;

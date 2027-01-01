@@ -82,10 +82,10 @@ class ReadListCache {
   int get entryCount => _entries.length;
   ReadListOrigin? origin(Object? value) => value == null ? null : _origins[value];
 
-  int beginRefresh(ReadListKind kind, ReadListIdentity? identity) {
+  int beginRefresh(ReadListKind kind, ReadListIdentity? identity, {bool pending = true}) {
     final revision = ++_revision;
-    _refreshes[kind] = ReadListRefresh(identity, revision, pending: true);
-    _notify();
+    _refreshes[kind] = ReadListRefresh(identity, revision, pending: pending);
+    if (pending) _notify();
     return revision;
   }
 

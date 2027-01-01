@@ -3,11 +3,13 @@
 // sections, new conversations landing in the selected workspace, and the
 // display text.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/read_list_identity.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/state/workspaces_state.dart';
@@ -23,6 +25,23 @@ import 'support.dart';
 
 Workspace _w(String id, String title, {String? path}) =>
     Workspace(workspaceId: id, path: path ?? '/root/$title', title: title, sessionIds: const []);
+
+class _FollowClient extends DshClient {
+  _FollowClient() : super.withCarrier(FakeWorkspaceHost());
+
+  final follows = <StreamController<WorkspaceUpdate>>[];
+  final creation = Completer<({Workspace workspace, bool created})>();
+
+  @override
+  Stream<WorkspaceUpdate> watchWorkspaces() {
+    final stream = StreamController<WorkspaceUpdate>();
+    follows.add(stream);
+    return stream.stream;
+  }
+
+  @override
+  Future<({Workspace workspace, bool created})> createWorkspace(String path) => creation.future;
+}
 
 Future<void> _settle() async {
   for (var i = 0; i < 5; i++) {
@@ -47,6 +66,121 @@ void main() {
   }
 
   group('following the host', () {
+    ProviderContainer watching(_FollowClient client) {
+      final container = ProviderContainer(
+        overrides: [
+          readListLiveConnectionProvider.overrideWithValue(HostConnection(client: client, isLocal: true)),
+          readListIdentityProvider.overrideWithValue(const ReadListIdentity('first')),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.listen(workspacesProvider, (_, _) {});
+      return container;
+    }
+
+    testWidgets('only a full frame satisfies the deadline, and idle registries stay ready', (tester) async {
+      final client = _FollowClient();
+      final container = watching(client);
+      final old = client.follows.single;
+      old.add(WorkspaceUpsert(_w('partial', 'partial')));
+      await tester.pump();
+      expect(container.read(workspacesProvider).workspaces, isEmpty);
+      await tester.pump(const Duration(seconds: 6));
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.failed);
+      expect(old.hasListener, isFalse);
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(client.follows, hasLength(2));
+      client.follows.last.add(WorkspaceBaseline([_w('new', 'new')], [], []));
+      old.add(WorkspaceBaseline([_w('old', 'old')], [], []));
+      await tester.pump();
+      await tester.pump(const Duration(minutes: 1));
+      expect(client.follows, hasLength(2));
+      expect(container.read(workspacesProvider).ready, isTrue);
+      expect(container.read(workspacesProvider).workspaces.single.workspaceId, 'new');
+    });
+
+    testWidgets('losing a live follow revokes its registry and ignores late writes after recovery', (tester) async {
+      final client = _FollowClient();
+      final container = watching(client);
+      final old = client.follows.single;
+      old.add(WorkspaceBaseline([_w('old', 'old')], ['archived'], ['pinned']));
+      await tester.pump();
+      final controller = container.read(workspacesProvider.notifier);
+      final pending = controller.add('/late');
+      old.addError(const DshRemoteException('gateway/timeout', 'timeout'));
+      await tester.pump();
+      final failed = container.read(workspacesProvider);
+      expect(failed.status, WorkspacesStatus.failed);
+      expect(failed.workspaces, isEmpty);
+      expect(failed.archivedSessionIds, isEmpty);
+      expect(failed.pinnedSessionIds, isEmpty);
+      await expectLater(controller.remove('old'), throwsA(isA<DshTransportException>()));
+
+      await tester.pump(const Duration(seconds: 1));
+      client.follows.last.add(WorkspaceBaseline([_w('new', 'new')], [], []));
+      await tester.pump();
+      final current = container.read(workspacesProvider);
+      expect(current.workspaces.single.workspaceId, 'new');
+      client.creation.complete((workspace: _w('late', 'late'), created: true));
+      await pending;
+      expect(container.read(workspacesProvider), same(current));
+    });
+
+    testWidgets('unexpected end retries once, refusal waits for explicit invalidation', (tester) async {
+      final client = _FollowClient();
+      final container = watching(client);
+      await client.follows.single.close();
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.failed);
+      await tester.pump(const Duration(seconds: 1));
+      expect(client.follows, hasLength(2));
+      await tester.pump(const Duration(minutes: 1));
+      expect(client.follows, hasLength(2));
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.failed);
+
+      container.invalidate(workspacesProvider);
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.loading);
+      client.follows.last.addError(const DshRemoteException('permission/denied', 'denied'));
+      await tester.pump();
+      await tester.pump(const Duration(minutes: 1));
+      expect(client.follows, hasLength(3));
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.failed);
+      container.invalidate(workspacesProvider);
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.loading);
+      client.follows.last.add(const WorkspaceBaseline([], [], []));
+      await tester.pump();
+      expect(container.read(workspacesProvider).ready, isTrue);
+      await tester.pump(Duration.zero);
+    });
+
+    testWidgets('identity change cancels a pending retry and disconnect retires the new follow', (tester) async {
+      final client = _FollowClient();
+      final container = watching(client);
+      client.follows.single.addError(const DshTransportException('lost'));
+      await tester.pump();
+      container.updateOverrides([
+        readListLiveConnectionProvider.overrideWithValue(container.read(readListLiveConnectionProvider)),
+        readListIdentityProvider.overrideWithValue(const ReadListIdentity('second')),
+      ]);
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.loading);
+      final fresh = client.follows.last;
+      fresh.add(WorkspaceBaseline([_w('new', 'new')], [], []));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(client.follows, hasLength(2));
+      expect(container.read(workspacesProvider).ready, isTrue);
+      container.updateOverrides([
+        readListLiveConnectionProvider.overrideWithValue(null),
+        readListIdentityProvider.overrideWithValue(const ReadListIdentity('second')),
+      ]);
+      expect(container.read(workspacesProvider).status, WorkspacesStatus.offline);
+      expect(fresh.hasListener, isFalse);
+      fresh.add(WorkspaceBaseline([_w('late', 'late')], [], []));
+      await tester.pump();
+      expect(container.read(workspacesProvider).workspaces, isEmpty);
+      await tester.pump(Duration.zero);
+    });
+
     test('baseline, then upsert / order / remove / pinned frames', () async {
       final host = FakeWorkspaceHost(folders: ['/root/a', '/root/b']);
       host.seedWorkspace('/root/a');

@@ -31,6 +31,7 @@ import '../../state/sessions_state.dart';
 import '../../state/slim_mode_state.dart';
 import '../../state/read_list_cache.dart';
 import '../../state/read_list_identity.dart';
+import '../../state/workspace_sessions.dart';
 import '../../state/workspaces_state.dart';
 import '../bots/bots_page.dart' show BotsPage, UnreadBadge;
 import '../chat/media/media_format.dart' show chatTitleShown;
@@ -165,10 +166,7 @@ class SessionsDrawer extends ConsumerWidget {
     // A phone on its side: the top of the drawer (brand, search, filters)
     // would leave room for two conversations, so it scrolls away with them.
     final short = MediaQuery.sizeOf(context).height < WindowClass.compactHeight;
-    // What WorkspaceSwitcher shows anything for: the host's workspaces, or a
-    // read-only list it is keeping on screen meanwhile.
-    final switcher =
-        ref.watch(workspacesProvider.select((s) => s.ready)) || ref.watch(drawerScopeProvider)?.readOnly == true;
+    final switcher = ref.watch(workspaceSwitcherVisibleProvider);
     // 精简模式: her row goes with her room, and 模式 with the last mode besides 工作
     // (网页界面 is still in 设置 › 界面).
     final companion = ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.companion)));
@@ -501,8 +499,10 @@ class DrawerSessionList extends ConsumerWidget {
     final l10n = context.l10n;
     if (ref.watch(activeAgentBackendProvider) != null) return AgentSessionDrawerList(onClose: onClose);
     final sessions = ref.watch(sessionsProvider);
+    var recovery = WorkspaceRecovery.idle;
     if (TickerMode.valuesOf(context).enabled && ModalRoute.isCurrentOf(context) != false) {
       ref.watch(sessionListRefreshProvider(SessionArchiveFilter.active));
+      recovery = ref.watch(workspaceRecoveryProvider);
     }
     final identity = ref.watch(readListIdentityProvider);
     final workspace = ref.watch(selectedWorkspaceProvider);
@@ -532,16 +532,24 @@ class DrawerSessionList extends ConsumerWidget {
         final registry = ref.watch(workspacesProvider);
         final cache = ref.read(readListCacheProvider);
         final registryCurrent = cache.current(registry, identity, liveConn.client);
+        if (registry.status == WorkspacesStatus.failed) {
+          return _Centered(
+            child: EmptyView(
+              compact: true,
+              title: l10n.remoteWorkspaceErrLoad,
+              actionLabel: l10n.commonRetry,
+              onAction: () => ref.invalidate(workspacesProvider),
+            ),
+          );
+        }
         final staleWorkspace =
-            prefs.loaded &&
-            prefs.selected != null &&
-            (registry.status == WorkspacesStatus.failed ||
-                (registryCurrent && registry.ready && workspace == null));
+            prefs.loaded && prefs.selected != null && registryCurrent && registry.ready && workspace == null;
         if (staleWorkspace) {
           final staleId = prefs.selected;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!context.mounted) return;
-            if (ref.read(workspacePrefsProvider).selected == staleId) {
+            if (identical(ref.read(workspacesProvider), registry) &&
+                ref.read(workspacePrefsProvider).selected == staleId) {
               unawaited(ref.read(workspacePrefsProvider.notifier).select(null));
             }
           });
@@ -557,16 +565,27 @@ class DrawerSessionList extends ConsumerWidget {
     // DS Bot's conversations (its Bots' chats, groups, members' sessions)
     // fold into one row that opens the Bot pages.
     final botReady = ref.watch(dsBotProvider.select((s) => s.ready));
-    final showBots = scope.bots.isNotEmpty || (workspace == null && botReady);
+    final showBots = scope.bots.isNotEmpty || (!scope.scoped && botReady);
+    final retry = TextButton.icon(
+      icon: const Icon(AppIcons.offline),
+      label: Text('${l10n.remoteWorkspaceErrLoad} · ${l10n.commonRetry}'),
+      onPressed: () => ref.read(sessionsProvider.notifier).retryWorkspaceReads(),
+    );
     if (scope.sessions.isEmpty && !showBots && ref.watch(drawerViewProvider).folders.isEmpty) {
       if (scope.readOnly) return _Centered(child: Text(readListStatusText(scope.status)));
-      return workspace == null ? const _EmptyState() : const _WorkspaceEmptyState();
+      if (recovery == WorkspaceRecovery.loading) return const _SkeletonList();
+      if (recovery == WorkspaceRecovery.failed) return _Centered(child: retry);
+      return scope.scoped ? const _WorkspaceEmptyState() : const _EmptyState();
     }
     return DrawerConversationList(
       now: now,
       onNewChat: onClose,
       readOnly: scope.readOnly,
-      leading: showBots
+      leading: recovery == WorkspaceRecovery.failed
+          ? retry
+          : recovery == WorkspaceRecovery.loading
+          ? const LinearProgressIndicator()
+          : showBots
           ? DsBotDrawerRow(
               running: scope.bots.any((s) => s.running),
               onTap: () {

@@ -347,11 +347,6 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     // opening a DSH conversation from the drawer goes back to DSH.
     final engine = ref.watch(activeAgentBackendProvider);
     final external = engine != null;
-    ref.listen(currentSessionProvider, (previous, next) {
-      if (next != null && next != previous && ref.read(activeAgentBackendProvider) != null) {
-        unawaited(ref.read(agentBackendChoiceProvider.notifier).select(null));
-      }
-    });
     // Another engine is another page: an agent's eases in rather than
     // swapping under the finger that picked it.
     final chat =

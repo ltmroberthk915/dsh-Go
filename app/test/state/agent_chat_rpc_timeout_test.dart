@@ -32,6 +32,7 @@ class _Carrier extends DshCarrier implements DshMuxLink {
   _Carrier({this.timeoutProbe = true});
 
   final bool timeoutProbe;
+  bool silentProbe = false;
   final refusals = <String>[];
   final operations = <String>[];
   List<AgentEvent> events = const [];
@@ -61,10 +62,12 @@ class _Carrier extends DshCarrier implements DshMuxLink {
       item({'type': 'ready', 'clientId': 'test', 'host': {'home': '/w'}});
       return;
     }
-    expect(endpoint, agentBackendsWatchEndpoint);
+    // A fake transport can be called inside tester.pump's async guard.
+    if (endpoint != agentBackendsWatchEndpoint) throw StateError('Unexpected stream endpoint $endpoint');
     final request = (payload['args'] as Map)['request'] as Map;
     if (request.containsKey('node')) {
       operations.add('probe');
+      if (silentProbe) return;
       if (timeoutProbe && operations.length == 1) {
         emit({'type': 'error', 'error': {'code': 'RPC_TIMEOUT', 'message': 'stream open deadline'}});
       } else {
@@ -337,6 +340,46 @@ void main() {
     expect(container.read(agentChatProvider).attached, isTrue);
     foreground();
     expect(carrier.operations, ['probe', 'codex/one', 'codex/one']);
+  });
+
+  testWidgets('a silent link probe releases its stream and a fresh Codex watch can attach', (tester) async {
+    final carrier = _Carrier(timeoutProbe: false)..silentProbe = true;
+    final client = DshClient.withCarrier(carrier);
+    final channel = client.openAgentChannel();
+    final failed = expectLater(channel.attach('codex/one'), throwsA(isA<DshTransportException>()));
+    await tester.pump();
+    expect(carrier.operations, ['probe']);
+    await tester.pump(const Duration(seconds: 90));
+    expect(client.mux.activeStreamEndpoints, isNot(contains(agentBackendsWatchEndpoint)));
+    await failed;
+
+    carrier.silentProbe = false;
+    final attachment = await channel.attach('codex/one');
+    expect(attachment.session.key, 'codex/one');
+    expect(carrier.operations, ['probe', 'probe', 'codex/one']);
+    await channel.dispose();
+    await client.close();
+  });
+
+  test('reopening a detached task retries a watch that was already reconnecting when detached', () async {
+    final carrier = _Carrier(timeoutProbe: false);
+    final container = await _relay('detach-during-reconnect', carrier);
+    AgentChatView view() => container.read(agentChatProvider);
+    await container.read(agentChatProvider.notifier).resume(one);
+    pause();
+    carrier.dropWatch();
+    await _until(() => !view().connected);
+
+    // The carrier delivers the timeout in a microtask, after the new Activity resumes.
+    carrier.refusals.add('RPC_TIMEOUT');
+    foreground();
+    expect(carrier.operations, ['probe', 'codex/one', 'codex/one']);
+    pause();
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.detached);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+
+    await _until(() => view().attached);
+    expect(carrier.operations, ['probe', ...List.filled(3, 'codex/one')]);
   });
 
   test('a direct computer never opts in to remote watch retries', () async {

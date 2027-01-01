@@ -34,6 +34,31 @@ import '../theme/theme.dart';
 import 'text_prompt.dart';
 import 'workspace_format.dart';
 
+// AsyncLoading may still expose the previous host. A reconnect can also
+// replace the transport generation without replacing the client.
+HostConnection? _pickerConnection(AsyncValue<HostConnection?> value) {
+  final conn = value.asData?.value;
+  if (conn == null || value.isLoading || value.hasError) return null;
+  return switch (conn.client.mux.state) {
+    DshConnectionState.reconnecting || DshConnectionState.unauthorized || DshConnectionState.closed => null,
+    _ => conn,
+  };
+}
+
+class _PickerOwner {
+  _PickerOwner(this.client) : _generation = client?.mux.generation;
+
+  final DshClient? client;
+  MuxGeneration? _generation;
+
+  bool matches(HostConnection? connection) {
+    if (client == null || !identical(connection?.client, client)) return false;
+    // A lazily started client may first connect while opening this page.
+    _generation ??= client?.mux.generation;
+    return identical(_generation, client?.mux.generation);
+  }
+}
+
 /// Picks a folder on the active host; null when dismissed. [confirmLabel]
 /// is the verb on the browser's button (「添加」 → 「添加「dsh-app」」).
 Future<String?> showDirectoryPicker(
@@ -41,9 +66,12 @@ Future<String?> showDirectoryPicker(
   String? title,
   String? confirmLabel,
   void Function(ModalRoute<Object?> route, Route<dynamic>? nextRoute)? onRouteChanged,
-}) {
+}) async {
   final l10n = context.l10n;
-  return showAppSheet<String>(
+  final container = ProviderScope.containerOf(context, listen: false);
+  HostConnection? connection() => _pickerConnection(container.read(activeConnectionProvider));
+  final owner = _PickerOwner(connection()?.client);
+  final picked = await showAppSheet<String>(
     context,
     isScrollControlled: true,
     onRouteChanged: onRouteChanged,
@@ -53,6 +81,7 @@ Future<String?> showDirectoryPicker(
       onRouteChanged: onRouteChanged,
     ),
   );
+  return picked != null && context.mounted && owner.matches(connection()) ? picked : null;
 }
 
 /// One place to start browsing from.
@@ -129,6 +158,15 @@ class DirectoryLocationsSheet extends ConsumerStatefulWidget {
 
 class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsSheet> {
   bool _busy = false;
+  late final _PickerOwner _owner;
+
+  @override
+  void initState() {
+    super.initState();
+    _owner = _PickerOwner(_pickerConnection(ref.read(activeConnectionProvider))?.client);
+  }
+
+  bool get _current => mounted && _owner.matches(_pickerConnection(ref.read(activeConnectionProvider)));
 
   Future<void> _browse(
     String? path, {
@@ -136,7 +174,7 @@ class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsShee
     DshClient? initialOwner,
     Object? initialError,
   }) async {
-    if (_busy) return;
+    if (_busy || !_current) return;
     final navigator = Navigator.of(context);
     final route = _DirectoryPickerRoute<String>(
       builder: (_) => DirectoryBrowserPage(
@@ -144,7 +182,7 @@ class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsShee
         confirmLabel: widget.confirmLabel,
         onRouteChanged: widget.onRouteChanged,
         initialLevel: initialLevel,
-        initialOwner: initialOwner,
+        initialOwner: initialOwner ?? _owner.client,
         initialError: initialError,
       ),
       onRouteChanged: widget.onRouteChanged,
@@ -152,13 +190,13 @@ class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsShee
     widget.onRouteChanged?.call(route, null);
     final picked = await navigator.push(route);
     widget.onRouteChanged?.call(route, null);
-    if (picked != null && mounted && navigator.mounted) navigator.pop(picked);
+    if (picked != null && _current && navigator.mounted) navigator.pop(picked);
   }
 
   Future<void> _typePath() async {
-    if (_busy) return;
+    if (_busy || !_current) return;
     final path = await askFolderPath(context, onRouteChanged: widget.onRouteChanged);
-    if (path == null || !mounted) return;
+    if (path == null || !_current) return;
     final conn = ref.read(activeConnectionProvider).value;
     if (conn == null) return;
     // Without the browser the typed folder is the answer; the host checks it.
@@ -177,7 +215,7 @@ class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsShee
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-    if (!mounted || !identical(ref.read(activeConnectionProvider).value?.client, client)) return;
+    if (!_current) return;
     // Native-picker hosts advertise the endpoint on the carrier but refuse
     // `directoryPicker/list`; accept the typed path directly and let the host validate it.
     if (_isPickerUnavailable(error)) {
@@ -190,7 +228,8 @@ class _DirectoryLocationsSheetState extends ConsumerState<DirectoryLocationsShee
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final conn = ref.watch(activeConnectionProvider).value;
+    final current = _pickerConnection(ref.watch(activeConnectionProvider));
+    final conn = _owner.matches(current) ? current : null;
     final local = conn?.isLocal ?? true;
     final phoneStorage = ref.watch(settingsProvider.select((s) => s.phoneStorage));
     final recent = ref.watch(workspacePrefsProvider.select((p) => p.recent));
@@ -374,11 +413,14 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
   /// Folders walked through, for 「返回」 one level at a time.
   final List<String> _history = [];
 
-  DshClient? get _client => ref.read(activeConnectionProvider).value?.client;
+  late final _PickerOwner _owner;
+  DshClient? get _client =>
+      _owner.matches(_pickerConnection(ref.read(activeConnectionProvider))) ? _owner.client : null;
 
   @override
   void initState() {
     super.initState();
+    _owner = _PickerOwner(widget.initialOwner ?? _pickerConnection(ref.read(activeConnectionProvider))?.client);
     if (widget.initialLevel != null) {
       _level = widget.initialLevel;
       _levelOwner = widget.initialOwner;
@@ -400,7 +442,7 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
     var launchSystemPicker = false;
     try {
       final level = await client.browseDirectory(path);
-      if (!mounted) return;
+      if (!mounted || !identical(_client, client)) return;
       setState(() {
         if (record && _level != null && _level!.path != level.path) _history.add(_level!.path);
         _level = level;
@@ -409,7 +451,7 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
         _showHidden = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !identical(_client, client)) return;
       if (_level == null) {
         final current = ref.read(activeConnectionProvider).value;
         launchSystemPicker = identical(current?.client, client) && _canUseSystemPickerFallback(e, current);
@@ -426,7 +468,7 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
   Future<void> _pickWithSystem() async {
     if (_pickingSystem) return;
     final conn = ref.read(activeConnectionProvider).value;
-    if (conn == null || !conn.isThisComputer) return;
+    if (conn == null || !conn.isThisComputer || !identical(_client, conn.client)) return;
     final client = conn.client;
     final title = context.l10n.remoteDirectoryPickerTitle;
     setState(() => _pickingSystem = true);
@@ -434,24 +476,25 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
     try {
       path = await FilePicker.getDirectoryPath(dialogTitle: title, initialDirectory: widget.start);
     } catch (e) {
-      if (mounted) _toast(workspaceErrorText(e));
+      if (mounted && identical(_client, client)) _toast(workspaceErrorText(e));
       return;
     } finally {
       if (mounted) setState(() => _pickingSystem = false);
     }
     if (path == null || path.isEmpty || !mounted) return;
     final current = ref.read(activeConnectionProvider).value;
-    if (current == null || !current.isThisComputer || !identical(current.client, client)) return;
+    if (current == null || !current.isThisComputer || !identical(_client, client)) return;
     Navigator.of(context).pop(path);
   }
 
   Future<void> _enterPath() async {
+    if (_client == null) return;
     final path = await askFolderPath(
       context,
       confirm: widget.confirmLabel,
       onRouteChanged: widget.onRouteChanged,
     );
-    if (path != null && mounted) Navigator.of(context).pop(path);
+    if (path != null && mounted && _client != null) Navigator.of(context).pop(path);
   }
 
   Future<void> _back() async {
@@ -463,7 +506,7 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
   Future<void> _newFolder() async {
     final level = _level;
     final client = _levelOwner;
-    if (level == null || client == null || _busy) return;
+    if (level == null || client == null || _busy || !identical(_client, client)) return;
     final local = ref.read(activeConnectionProvider).value?.isLocal ?? true;
     final name = await askFolderName(
       context,
@@ -493,7 +536,10 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final conn = ref.watch(activeConnectionProvider).value;
+    final conn = _pickerConnection(ref.watch(activeConnectionProvider));
+    if (!_owner.matches(conn)) {
+      return AppPage(title: l10n.remoteDirectoryPickerTitle, slivers: const [SliverToBoxAdapter(child: FeatureOffline())]);
+    }
     final local = conn?.isLocal ?? true;
     final level = _level;
     final title = level == null ? l10n.remoteDirectoryPickerTitle : levelTitle(level, local: local);
@@ -573,7 +619,11 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
             bottom: 0,
             child: FormBottomBar(
               child: FilledButton(
-                onPressed: level == null || _busy ? null : () => Navigator.of(context).pop(level.path),
+                onPressed: level == null || _busy
+                    ? null
+                    : () {
+                        if (_client != null && identical(_client, _levelOwner)) Navigator.of(context).pop(level.path);
+                      },
                 child: Text(
                   level == null ? confirmLabel : l10n.remoteDirectoryConfirmFolder(confirmLabel, title),
                   maxLines: 1,

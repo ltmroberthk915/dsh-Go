@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show RemoteDshClient;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -13,6 +14,7 @@ import '../phone/phone_channel.dart';
 import '../phone/phone_approval.dart';
 import '../companion/companion_state.dart';
 import '../pets/pet_signals.dart' show petHearAlert, petOnScreenProvider, petEventBusProvider;
+import 'agent_backend_state.dart' show activeAgentBackendProvider;
 import 'app_info.dart';
 import 'android_features.dart';
 import 'bots_state.dart';
@@ -22,6 +24,7 @@ import 'hosts_state.dart';
 import 'phone_turn_end.dart';
 import 'phone_state.dart' show phoneChannelProvider;
 import 'sessions_state.dart';
+import 'ui_mode_state.dart';
 
 export '../notify/chat_alerts.dart';
 export '../notify/notify_channel.dart';
@@ -206,6 +209,13 @@ final viewedChatProvider = Provider<ChatTarget?>((ref) {
   if (!ref.watch(chatOnScreenProvider)) return null;
   final session = ref.watch(currentSessionProvider);
   if (session == null) return null;
+  // The shell owns engine resolution. Notification bookkeeping alone must
+  // never open a network connection just to check which chat is on screen.
+  if (ref.exists(activeAgentBackendProvider) &&
+      !ref.watch(uiModeProvider).web &&
+      ref.watch(activeAgentBackendProvider) != null) {
+    return null;
+  }
   return (host: ref.watch(activeHostProvider), sessionId: session);
 });
 
@@ -586,6 +596,7 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
         identical(_trackers[host]?.$2, tracker);
     tracker = HostAlertTracker(
       host: host,
+      androidTunnel: ref.read(operatingSystemProvider) == 'android' && connection.client.remoteCarrier != null,
       source: ref.read(alertSourceFactoryProvider)(connection),
       onAlert: (alert) {
         if (attached()) _onAlert(alert);

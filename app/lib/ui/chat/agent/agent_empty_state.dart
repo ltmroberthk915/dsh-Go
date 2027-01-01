@@ -124,7 +124,7 @@ class AgentEmptyState extends ConsumerWidget {
     final l10n = context.l10n;
     final compact = DshThemeStyle.of(context).emptyState.layout == ThemeEmptyLayout.compact;
     // Where the session will start, by its folder's name.
-    final workspace = ref.watch(selectedWorkspaceProvider);
+    final workspace = backendId == 'codex' ? null : ref.watch(selectedWorkspaceProvider);
     final folder = workspace != null
         ? workspaceTitle(workspace)
         : folderLabel(ref.watch(agentNewChatCwdProvider)) ?? l10n.viewEmptyHostDefaultDirectory;

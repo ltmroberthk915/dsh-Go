@@ -8,6 +8,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/notify_state.dart';
@@ -325,7 +326,12 @@ void main() {
     testWidgets('the handle goes back to native with the conversation on screen', (tester) async {
       final container = await _pumpHome(tester, _windows.first, session: 's1');
       await container.read(uiModeProvider.notifier).set(UiMode.web);
+      await container.read(agentBackendChoiceProvider.notifier).select('codex');
+      expect(container.read(activeAgentBackendProvider), 'codex');
       _page.post('DshAppState', jsonEncode({'session': 's4'}));
+      await tester.pump();
+      expect(container.read(agentBackendChoiceProvider), 'codex');
+      expect(container.read(viewedChatProvider)?.sessionId, 's4');
       await tester.tap(_handle);
       await tester.pumpAndSettle();
       expect(find.text('切回原生界面'), findsOneWidget);
@@ -335,6 +341,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(container.read(uiModeProvider).mode, UiMode.native);
       expect(container.read(currentSessionProvider), 's4');
+      expect(container.read(agentBackendChoiceProvider), isNull);
     });
 
     // English smoke golden (i18n): the handle and its sheet, light.

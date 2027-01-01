@@ -997,6 +997,40 @@ void main() {
     ]);
   });
 
+  for (final transport in ['HTTP', 'remote']) {
+    test('$transport agent sessions distinguish a valid empty list from a malformed catalog', () async {
+      Object? result;
+      final client = transport == 'HTTP'
+          ? DshClient(_CatalogConnection(() => result))
+          : DshClient.withCarrier(_RemoteCarrier((endpoint, args) {
+              expect(endpoint, agentBackendsCallEndpoint);
+              expect(args['request'], {'op': 'sessions', 'backend': 'codex', 'lang': 'zh'});
+              return {'ok': true, 'result': result};
+            }));
+      addTearDown(client.close);
+      for (final invalid in <Object?>[
+        null,
+        [],
+        {},
+        {'sessions': null},
+        {'sessions': 'invalid'},
+        {'sessions': [null]},
+        {'sessions': [{'id': 'valid'}, {'title': 'missing id'}]},
+        {'sessions': [{'id': 1}]},
+        {'sessions': [{'id': ''}]},
+        {'sessions': [{'id': '  '}]},
+      ]) {
+        result = invalid;
+        await expectLater(client.agentBackendSessions('codex'), throwsA(isA<DshProtocolException>()));
+      }
+      result = {'sessions': []};
+      expect(await client.agentBackendSessions('codex'), isEmpty);
+      result = {'sessions': [{'id': 'archived:old', 'extra': true}]};
+      final summary = (await client.agentBackendSessions('codex')).single;
+      expect((summary.id, summary.title, summary.cwd), ('archived:old', '', ''));
+    });
+  }
+
   test('AgentSessionSummary and AgentLiveSession treat non-positive epoch timestamps as null', () async {
     const validMs = 1760000000000;
     for (final raw in <Object?>[null, 0, -1, 0.0, -500.0, '0']) {
@@ -1046,6 +1080,25 @@ void main() {
       ('ok', DateTime.fromMillisecondsSinceEpoch(validMs)),
     ]);
   });
+}
+
+class _CatalogConnection extends DshConnection {
+  _CatalogConnection(this.result) : super(Uri.parse('http://127.0.0.1'));
+  final Object? Function() result;
+
+  @override
+  Future<DshHttpResponse> get(
+    String path, {
+    Map<String, String>? query,
+    Map<String, String>? headers,
+    Duration? timeout,
+    bool followRedirects = true,
+    int? maxResponseBytes,
+  }) async {
+    expect(path, '$agentBackendsPath/sessions');
+    expect(query, {'backend': 'codex', 'lang': 'zh'});
+    return DshHttpResponse(200, 'application/json', utf8.encode(jsonEncode(result())));
+  }
 }
 
 class _RemoteCarrier extends DshCarrier {

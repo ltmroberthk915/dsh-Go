@@ -7,6 +7,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/remote/link_status.dart' show HostLinkDiagnosticCode;
 import 'package:dsh_app/state/agent_backend_state.dart';
 import 'package:dsh_app/state/agent_transcript_cache.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -158,6 +159,19 @@ class _FixedChoice extends AgentBackendChoiceController {
 class _NoEngineSettings extends EngineSettingsController {
   @override
   Future<EngineSettings?> build() async => null;
+}
+
+class _RetainedRemote extends RemoteConnectionController {
+  _RetainedRemote(super.host, this.connection);
+
+  final HostConnection connection;
+  int retries = 0;
+
+  @override
+  Future<HostConnection?> build() async => connection;
+
+  @override
+  void retry() => retries++;
 }
 
 AgentTranscriptCache _memoryCache() => AgentTranscriptCache(root: () => Future.error('memory-only'));
@@ -402,6 +416,64 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 30));
 
     expect(container.read(agentChatProvider).running, isTrue);
+  });
+
+  testWidgets('Codex shows a replaced host and retries only on tap while the client is retained', (tester) async {
+    usePhoneView(tester);
+    SharedPreferences.setMockInitialValues({});
+    const hostRef = HostRef.relay('pc-replaced');
+    const failure = HostLinkError(
+      HostLinkErrorKind.other,
+      '远程连接已被替换',
+      diagnosticCode: HostLinkDiagnosticCode.remoteConnectionReplaced,
+    );
+    final host = _FakeFeedHost();
+    final client = host.client();
+    final remote = _RetainedRemote(
+      hostRef,
+      HostConnection(client: client, isLocal: false, kind: hostRef.kind, hostId: hostRef.id),
+    );
+    final statuses = StreamController<HostLinkStatus>();
+    await tester.pumpWidget(
+      testApp(
+        overrides: [
+          activeHostProvider.overrideWith(() => _FixedHost(hostRef)),
+          hostNameProvider(hostRef).overrideWithValue('PC'),
+          hostLinkStatusProvider(hostRef).overrideWith((ref) => statuses.stream),
+          remoteConnectionProvider(hostRef).overrideWith(() => remote),
+          activeConnectionProvider.overrideWith((ref) => ref.watch(remoteConnectionProvider(hostRef))),
+          agentBackendChoiceProvider.overrideWith(() => _FixedChoice('codex')),
+          agentTranscriptCacheProvider.overrideWithValue(_memoryCache()),
+          localConnectionProvider.overrideWith(NoLocalEngine.new),
+          sessionsProvider.overrideWith(() => FakeSessions()),
+          engineSettingsProvider.overrideWith(_NoEngineSettings.new),
+          agentBackendsProvider.overrideWith((ref) async => null),
+          settingsProvider.overrideWith(() => TestSettings()),
+        ],
+        const AgentChatScreen(),
+      ),
+    );
+    statuses.add(const HostLinkStatus(HostLinkPhase.connected));
+    await pumpFrames(tester);
+    final scope = ProviderScope.containerOf(tester.element(find.byType(AgentChatScreen)), listen: false);
+    expect(scope.read(agentBackendsConnectionProvider)?.client, same(client));
+    expect(find.byTooltip('重新连接'), findsNothing);
+
+    statuses.add(const HostLinkStatus(HostLinkPhase.failed, error: failure));
+    await pumpFrames(tester);
+    await tester.pump(const Duration(seconds: 3));
+    expect(scope.read(agentBackendsConnectionProvider)?.client, same(client));
+    expect(find.text(failure.message), findsOneWidget);
+    expect(remote.retries, 0);
+    await tester.tap(find.byTooltip('重新连接'));
+    await pumpFrames(tester);
+    expect(remote.retries, 1);
+    expect(host.requests.where((request) => request['op'] == 'submit'), isEmpty);
+
+    await statuses.close();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+    await client.close();
   });
 
   testWidgets('AgentChatScreen shows 运行中 and Stop button during streaming after trimmed attach and cancels on tap', (

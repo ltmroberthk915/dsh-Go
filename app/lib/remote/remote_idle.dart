@@ -16,13 +16,14 @@ final remoteWebOpenProvider = Provider.autoDispose.family<void, RemoteTunnelCarr
 /// Keep the mux and its identity across an idle background period, while
 /// letting Android turn the radio off. Never wake just to check for work.
 class RemoteIdle {
-  RemoteIdle(this.ref, this.onSuspend) {
+  RemoteIdle(this.ref, this.onSuspend, {this.onHidden}) {
     _lifecycle = AppLifecycleListener(onStateChange: _lifecycleChanged);
     _lifecycleChanged(WidgetsBinding.instance.lifecycleState);
   }
 
   final Ref ref;
   final VoidCallback onSuspend;
+  final VoidCallback? onHidden;
   late final AppLifecycleListener _lifecycle;
   Timer? _timer;
   bool _hidden = false;
@@ -31,14 +32,17 @@ class RemoteIdle {
   RemoteTunnelCarrier? _sleeping;
 
   bool get suspended => _sleeping != null;
+  bool get hidden => _hidden;
 
   void _lifecycleChanged(AppLifecycleState? state) {
-    if (state == null || state == AppLifecycleState.inactive) return;
-    if (state == AppLifecycleState.resumed) {
+    if (state == null) return;
+    // A system dialog may hold focus while the Activity is already visible.
+    if (state == AppLifecycleState.resumed || state == AppLifecycleState.inactive) {
       _hidden = _detached = false;
       resume();
       return;
     }
+    if (!_hidden) onHidden?.call();
     _hidden = true;
     if (!_detached && state == AppLifecycleState.detached) {
       _detached = true;
@@ -73,7 +77,7 @@ class RemoteIdle {
   void _check() {
     _timer = null;
     final carrier = _candidate!;
-    if (_busy(carrier) || !carrier.suspendIfIdle()) {
+    if (busy(ref, carrier) || !carrier.suspendIfIdle()) {
       // In-flight calls and transfers have no common completion signal.
       _timer = Timer(const Duration(seconds: 75), _check);
       return;
@@ -83,7 +87,9 @@ class RemoteIdle {
     onSuspend();
   }
 
-  bool _busy(RemoteTunnelCarrier carrier) {
+  // A WebView or a backup waiting for confirmation can own a session even
+  // with no RPC in flight. Check again immediately before replacing it.
+  static bool busy(Ref ref, RemoteTunnelCarrier carrier, {bool reconnecting = false}) {
     if (ref.exists(remoteWebOpenProvider(carrier)) || ref.exists(sessionBackupSessionProvider)) return true;
     if (ref.exists(callChatProvider) && ref.read(callChatProvider) != null) return true;
     final id = ref.exists(currentSessionProvider) ? ref.read(currentSessionProvider) : null;
@@ -92,9 +98,9 @@ class RemoteIdle {
     }
     if (!ref.exists(agentChatProvider)) return false;
     final chat = ref.read(agentChatProvider);
-    // The controller detaches idle Codex watches after its short-switch
-    // grace period. Do not cut a watch early and force a large history load.
-    return chat.attached ||
+    // Idle watches resume on immediate reconnect. For background sleep
+    // respect the controller's short-switch grace period before detaching.
+    return (!reconnecting && chat.attached) ||
         chat.opening ||
         chat.running ||
         chat.pending != null ||

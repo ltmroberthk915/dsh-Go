@@ -40,6 +40,22 @@ SessionSummary externalColdSession(String id, {DateTime? updatedAt}) => SessionS
 });
 
 void main() {
+  test('only an Android computer tunnel slows the silent desktop fallback', () {
+    Duration? interval(HostRef host, {bool tunnel = true}) => HostAlertTracker(
+      host: host,
+      androidTunnel: tunnel,
+      source: FakeAlertSource(),
+      onAlert: (_) {},
+      onWithdraw: (_, _, _) {},
+      onSessionGone: (_, _) {},
+    ).externalPollInterval;
+    const computer = HostRef.computer('pc');
+    expect(interval(computer), const Duration(minutes: 2));
+    expect(interval(computer, tunnel: false), const Duration(seconds: 15));
+    expect(interval(const HostRef.relay('pc')), isNull);
+    expect(interval(HostRef.local), isNull);
+  });
+
   test('computer host polls and alerts for external Desktop turn completions even with frozen updatedAt', () async {
     final source = FakeAlertSource();
     final alerts = <ChatAlert>[];

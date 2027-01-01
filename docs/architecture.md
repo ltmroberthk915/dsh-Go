@@ -196,6 +196,12 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart` 
 
 外部 agent 会话目录的 WS `sessions` 命令可用 `cached:true` 先取最近成功值，再由原通道接收后台刷新结果；缓存归 hub，通知归请求通道，旧值回包先于刷新推送。HTTP 与 Remote 保持现读；范围、失效与关闭规则见 [目录缓存契约](design/bridge-contract.md#外部-agent-会话目录缓存)。两个入口的 hub、命令校验和 WS 处理保持同一语义；回归见 `runtime/tests/agent-host-catalog-cache.test.mjs` 与 `agent-host-catalog-lifecycle.test.mjs`。
 
+配对主机连接时，`RelayHostResolver` 先核对授权列表，再单独读取选中设备。描述中离线或缺少在线字段时向同一服务复核在线状态，身份和指纹校验保持不变。其他设备的描述异常不会中断当前主机解析。
+
+DSH 工作区由 `app/lib/state/workspace_sessions.dart` 为抽屉筛选、切换弹窗和管理页提供同一份可见会话。登记的会话 ID 优先。只有未被其他工作区认领且在当前连接见过无投影冷记录的外部会话，才按完整路径补入。配对主机上其余未归属会话按完整工作目录单列，目录筛选仅在当前视图有效，不写入主机登记表。数字表示当前可见数量，初次读取完成前不显示零。工作区订阅在 6 秒内未收到完整快照、意外结束或遇到临时传输错误时，暂停写入并在 1 秒后自动重试一次。失败保留选择，允许手动重试。回归见 `app/test/state/drawer_external_sync_test.dart` 和 `app/test/drawer/remote_session_refresh_test.dart`。
+
+Codex 工作区由 `app/lib/ui/workspace/codex_workspace_sheet.dart` 复用侧栏的全部历史，按完整工作目录归组，只统计主机返回的可见对话和当前打开的会话。无目录的只读历史只计入全部。主机负责汇总分页，手机截短的历史缓存不提供计数。断线时仅在配对主机指纹、服务、登录身份和凭据代次仍匹配时只读展示上次结果。连接恢复后重新查询，Windows 路径别名复用已确认的目录列表。`app/lib/state/codex_workspaces.dart` 按主机单独保存 Codex 的原始目录，供筛选和新建会话使用，不写 DSH 工作区登记表。回归见 `app/test/workspace/codex_workspaces_test.dart`。
+
 独立主机的 `acp:dsh` 会话先由 `lib/agents/catalog-filter.js` 读取投影缓存。缺失的标题和时间、预览及 ACP 恢复时未回放的历史由 `lib/agents/dsh-history.js` 只读本机 DSH v4 日志补齐，见 `runtime/tests/agent-host-dsh-history.test.mjs`。托管 Web 的探测与复用见 `runtime/agent-host/lib/dsh.js` 和 `runtime/tests/agent-host-dsh.test.mjs`。
 
 外部 agent 的资源默认值在 hub 构造时按宿主启动标记选择：`DSH_GO_RUNTIME_ROOT`（Android）或 `DSH_GO_OHOS_NATIVE_LIBRARY_DIR`（OHOS/iOS）非空时，最多 2 个会话、空闲阈值 10 分钟；电脑仍为 4 个、30 分钟。owner 可通过 `settings` 读取和保存 `idleMinutes` / `maxLive`，数据由两份 `agents/session-settings.js` 存在各自 host 的数据目录，保存成功后应用；新开会话先读取保存的限制，调低 `maxLive` 不直接关闭已有忙会话，见 [资源设置契约](design/bridge-contract.md#外部-agent-资源设置)。手机 ACP 后端的检测等待上限为 45 秒，其他检测仍为 20 秒；这是主机等待上限，超时不表示已终止后端探测。非零阈值每 60 秒检查，仅处理无观察者且 idle/disposed 的会话；0 在空闲且无人观察时立即关闭，包括第一次 attach 前的空档。满了再开新会话时先关最久没动的空闲会话，旧实例清理完才复用容量。此策略依据实际承载 hub 的宿主，与观察者 App 的平台无关；回归见 `runtime/tests/agent-host-settings.test.mjs`、`runtime/tests/agent-host-limits.test.mjs`、`runtime/tests/agent-host-phone-defaults.test.mjs`。

@@ -11,7 +11,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/connection_state.dart';
 import '../../state/deepseek_import_state.dart';
+import '../../state/read_list_identity.dart';
 import '../../state/sessions_state.dart';
+import '../../state/workspace_sessions.dart';
 import '../../state/workspaces_state.dart';
 import '../common/app_dialog.dart';
 import '../common/app_sheet.dart';
@@ -32,16 +34,33 @@ Future<Workspace?> addWorkspace(BuildContext context) async {
   final l10n = context.l10n;
   final container = ProviderScope.containerOf(context, listen: false);
   final messenger = ScaffoldMessenger.maybeOf(context);
+  final client = container.read(readListLiveConnectionProvider)?.client;
+  if (client == null) return null;
+  // Begin following before opening the picker even when launched directly.
+  container.read(workspacesProvider);
+  var generation = client.mux.generation;
+  bool current([Workspace? added]) {
+    if (!context.mounted || !identical(container.read(readListLiveConnectionProvider)?.client, client)) return false;
+    generation ??= client.mux.generation;
+    if (!identical(client.mux.generation, generation)) return false;
+    final registry = container.read(workspacesProvider);
+    return registry.ready && (added == null || registry.byId(added.workspaceId)?.path == added.path);
+  }
+
   final path = await showDirectoryPicker(context, title: l10n.remoteWorkspaceAdd, confirmLabel: l10n.commonAdd);
-  if (path == null) return null;
+  if (path == null || !current()) return null;
   try {
     final workspace = await container.read(workspacesProvider.notifier).add(path);
+    if (!current(workspace)) return null;
     final prefs = container.read(workspacePrefsProvider.notifier);
     if (parentFolder(path) case final parent?) await prefs.remember(parent);
+    if (!current(workspace)) return null;
     await prefs.select(workspace.workspaceId);
+    if (!current(workspace)) return null;
     messenger?.showBriefNotice(l10n.remoteWorkspaceAdded(workspaceTitle(workspace)));
     return workspace;
   } catch (e) {
+    if (!current()) return null;
     messenger?.showSnackBar(SnackBar(content: Text(workspaceErrorText(e, fallback: l10n.remoteWorkspaceErrAdd))));
     return null;
   }
@@ -49,10 +68,9 @@ Future<Workspace?> addWorkspace(BuildContext context) async {
 
 /// Conversation counts per workspace among the drawer's conversations.
 final workspaceCountsProvider = Provider<Map<String, int>>((ref) {
-  final visible = [for (final s in ref.watch(sessionsProvider).value ?? const <SessionSummary>[]) s.sessionId];
-  return {
-    for (final w in ref.watch(workspacesProvider).workspaces) w.workspaceId: workspaceConversationCount(w, visible),
-  };
+  final visible = ref.watch(workspaceSessionsProvider);
+  if (visible == null) return const {};
+  return visible.groups.map((id, rows) => MapEntry(id, rows.length + (visible.missing[id]?.length ?? 0)));
 });
 
 /// 「N 个对话」, or 「没有对话」.
@@ -178,7 +196,8 @@ class _WorkspaceActions extends ConsumerWidget {
     final l10n = context.l10n;
     final workspace = ref.watch(workspacesProvider.select((s) => s.byId(workspaceId)));
     final prefs = ref.watch(workspacePrefsProvider);
-    final count = ref.watch(workspaceCountsProvider.select((c) => c[workspaceId] ?? 0));
+    final count = ref.watch(workspaceCountsProvider.select((c) => c[workspaceId]));
+    final pending = ref.watch(workspaceSessionsProvider.select((s) => s?.missing.containsKey(workspaceId) == true));
     final local = ref.watch(activeConnectionProvider.select((c) => c.value?.isLocal ?? true));
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
@@ -209,11 +228,13 @@ class _WorkspaceActions extends ConsumerWidget {
                     overflow: TextOverflow.ellipsis,
                     style: AppType.monoLabel(color: theme.colorScheme.onSurfaceVariant),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    conversationCountLabel(count),
-                    style: AppType.tabular(theme.textTheme.bodySmall!.copyWith(color: colors.textTertiary)),
-                  ),
+                  if (count != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '${pending ? "≤" : ""}${conversationCountLabel(count)}',
+                      style: AppType.tabular(theme.textTheme.bodySmall!.copyWith(color: colors.textTertiary)),
+                    ),
+                  ],
                 ],
               ),
             ),

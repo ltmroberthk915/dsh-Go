@@ -23,6 +23,7 @@ class _GatewayRoute {
   late final Uri gateway;
   bool _stored = false;
   bool migrated = false;
+  bool lanExcluded = false;
 
   bool get isCurrent => _state.gatewayOwners[_key] == _owner;
 

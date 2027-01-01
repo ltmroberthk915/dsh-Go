@@ -87,12 +87,14 @@ void main() {
 
   test('in-flight calls, active terminal and voice streams prevent suspension', () async {
     final writing = client.createSession();
+    expect(carrier.reselectRouteIfIdle(), isFalse);
     expect(carrier.suspendIfIdle(), isFalse);
     await writing;
     for (final endpoint in ['terminal/retain', 'hostTerminal/follow', 'speech/follow']) {
       final stream = client.mux.open(endpoint, const {});
       await client.listSessions();
       expect(carrier.suspendIfIdle(), isFalse, reason: endpoint);
+      expect(carrier.reselectRouteIfIdle(), isFalse, reason: endpoint);
       await stream.cancel();
     }
     await client.listSessions();
@@ -110,6 +112,7 @@ void main() {
       'request': {'toolName': 'bash', 'callId': 'call-1', 'reason': 'escalate'},
     });
     await approval.timeout(_guard);
+    expect(carrier.reselectRouteIfIdle(), isFalse);
     expect(carrier.suspendIfIdle(), isFalse);
     expect(await client.listSessions(), isEmpty);
   });

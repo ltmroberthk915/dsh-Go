@@ -62,6 +62,7 @@ class RemoteHostSession {
     this.hasDsh = true,
     this.gatewayId,
     this.transport = 'relay',
+    this.lanExcluded = false,
     this.networkDiagnostics,
     this.inspectNetwork,
   });
@@ -83,6 +84,9 @@ class RemoteHostSession {
   /// Agent-host gateway identity reported by `harness.transport.describe`, if any.
   final String? gatewayId;
   final String transport;
+
+  /// The network hint at negotiation time, independent of the path ICE chose.
+  final bool lanExcluded;
 
   /// Initial payload-free snapshot; [inspectNetwork] refreshes native stats
   /// on demand without sending a health probe or starting a polling timer.
@@ -298,18 +302,29 @@ class RemoteTunnelCarrier extends DshCarrier
     'session/follow',
     'sessionAutoResume/watch',
     'workspace/follow',
+    // watchWorkspace reopens this read-only stream on every ready.
+    'workspaceFiles/changes',
     'job/list',
     agentBackendsWatchEndpoint,
   };
 
   bool get isSuspended => _resume != null;
 
+  /// Re-negotiate on the new route without clearing a terminal refusal.
+  /// The read-only bot feed can recover immediately but must not be parked
+  /// for an entire background period (it delivers notifications).
+  bool reselectRouteIfIdle() => _retireIfIdle(park: false);
+
   /// The app checks for idle work and background preferences first. Release
   /// the data and control sockets without retiring the client or its owner.
-  bool suspendIfIdle() {
+  bool suspendIfIdle() => _retireIfIdle(park: true);
+
+  bool _retireIfIdle({required bool park}) {
     final live = _session;
     final mux = _mux;
-    if (live == null ||
+    if (_closed ||
+        isSuspended ||
+        live == null ||
         live.isClosed ||
         mux == null ||
         mux.generation == null ||
@@ -317,11 +332,11 @@ class RemoteTunnelCarrier extends DshCarrier
         live._activeTransfers != 0 ||
         live.rpc.hasPendingCalls ||
         mux.pendingRequests.isNotEmpty ||
-        !mux.activeStreamEndpoints.every(_parkable.contains)) {
+        !mux.activeStreamEndpoints.every((s) => _parkable.contains(s) || !park && s == 'dsBot/feed')) {
       return false;
     }
-    _resume = Completer<void>();
-    // Retire the generation synchronously. The next openLink waits below.
+    if (park) _resume = Completer<void>();
+    // The next openLink waits for resume only when parked.
     mux.reconnect();
     return true;
   }

@@ -45,7 +45,6 @@ import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/quick_panel_state.dart';
 import '../../state/session_search.dart' show folderLabel;
-import '../../state/workspaces_state.dart';
 import '../agents/agent_widgets.dart' show AgentRow;
 import '../chat/agent/agent_cards.dart' show AgentPlanWell;
 import '../chat/agent/agent_handoff_sheet.dart';
@@ -678,7 +677,7 @@ class _Basics extends ConsumerWidget {
     final cwd = [
       transcript.cwd,
       view.session?.cwd,
-      if (!started) ref.watch(selectedWorkspaceProvider)?.path,
+      if (!started) ref.watch(agentWorkspaceCwdProvider),
     ].firstWhere((c) => c?.isNotEmpty ?? false, orElse: () => null);
     final workspace = folderLabel(cwd);
     final host = ref.watch(activeHostProvider);

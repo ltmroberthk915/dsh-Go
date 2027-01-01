@@ -12,6 +12,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 
 import '../l10n/l10n.dart';
+import '../remote/mobile_session_snapshot.dart';
 import 'ui_config_model.dart';
 import 'ui_config_parser.dart' show UiMessages;
 import 'ui_config_schema.dart';
@@ -655,7 +656,7 @@ class DshUiRemoteHost implements UiRemoteHost {
       }
     }
     _lastKnownId = null;
-    return _pickRecentSessionId(await client.listSessions());
+    return _pickRecentSessionId(await MobileSessionSnapshot.read(client));
   }
 
   static String? _pickRecentSessionId(List<SessionSummary> sessions) {
