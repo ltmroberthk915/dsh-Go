@@ -50,6 +50,17 @@ class _MemoryCarrier extends DshCarrier {
   Future<void> close() async {}
 }
 
+class _ScopedCarrier extends _MemoryCarrier implements ScopedSessionListCarrier {
+  final reads = <({String? workspaceId, Completer<RpcResult> reply})>[];
+
+  @override
+  Future<RpcResult> callScopedSessionList({String? workspaceId}) {
+    final reply = Completer<RpcResult>();
+    reads.add((workspaceId: workspaceId, reply: reply));
+    return reply.future;
+  }
+}
+
 class _MemoryLink implements DshMuxLink {
   _MemoryLink(this.carrier);
 
@@ -161,8 +172,77 @@ void main() {
     expect((await client.listSessions()).single.sessionId, 's1');
     expect((await client.listSessionsFor(SessionArchiveFilter.active)).single.sessionId, 's1');
     expect((await client.listSessionsFor(SessionArchiveFilter.archived)).single.sessionId, 's1');
+    expect(await client.scopedSessionList(workspaceId: 'w'), isNull);
+    expect(carrier.calls, hasLength(3));
     expect(() => client.connection, throwsStateError);
     await expectLater(client.rpc.call('bad endpoint'), throwsArgumentError);
+  });
+
+  test('scoped snapshots coalesce only within their workspace, generation and read epoch', () async {
+    final carrier = _ScopedCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    final global = client.scopedSessionList();
+    final first = client.scopedSessionList(workspaceId: 'a');
+    final overlapping = client.scopedSessionList(workspaceId: 'a');
+    final other = client.scopedSessionList(workspaceId: 'b');
+    expect(carrier.reads.map((r) => r.workspaceId), [null, 'a', 'b']);
+    client.invalidateSessionList();
+    final fresh = client.scopedSessionList(workspaceId: 'a');
+    expect(carrier.reads, hasLength(4));
+    for (final read in carrier.reads) {
+      read.reply.complete(
+        RpcOk({
+          'items': [
+            {'sessionId': read.workspaceId ?? 'global'},
+          ],
+          'truncated': read.workspaceId == null,
+        }),
+      );
+    }
+    expect((await global)!.truncated, isTrue);
+    expect((await first)!.items.single.sessionId, 'a');
+    expect(overlapping, same(first));
+    expect((await other)!.items.single.sessionId, 'b');
+    expect((await fresh)!.truncated, isFalse);
+    final lateRead = client.scopedSessionList(workspaceId: 'a');
+    expect(carrier.reads, hasLength(5));
+    client.mux.reconnect();
+    carrier.reads.last.reply.complete(const RpcOk({'items': [], 'truncated': false}));
+    await expectLater(lateRead, throwsA(isA<DshTransportException>()));
+  });
+
+  test('scoped reads distinguish empty, unavailable, malformed and failed lists', () async {
+    final carrier = _ScopedCarrier();
+    final client = DshClient.withCarrier(carrier);
+    addTearDown(client.close);
+    Future<ScopedSessionList?> read(RpcResult result) {
+      final pending = client.scopedSessionList(workspaceId: 'w');
+      carrier.reads.last.reply.complete(result);
+      return pending;
+    }
+
+    expect((await read(const RpcOk({'items': [], 'truncated': false})))!.items, isEmpty);
+    expect(await read(const RpcError(DshRemoteException('FEATURE_NOT_SUPPORTED', 'absent'))), isNull);
+    const limited = DshRemoteException('RATE_LIMITED', 'busy');
+    await expectLater(read(const RpcError(limited)), throwsA(same(limited)));
+    for (final value in [
+      {'items': []},
+      {'truncated': false},
+      {
+        'items': [null],
+        'truncated': false,
+      },
+      {
+        'items': List.filled(2049, {'sessionId': 's'}),
+        'truncated': true,
+      },
+    ]) {
+      await expectLater(read(RpcOk(value)), throwsA(isA<DshProtocolException>()));
+    }
+    for (final id in ['', ' trailing ', 'a\x00b', 'a' * 129]) {
+      expect(() => client.scopedSessionList(workspaceId: id), throwsArgumentError);
+    }
   });
 
   test('concurrent model pickers share a read until credentials or the connection change', () async {

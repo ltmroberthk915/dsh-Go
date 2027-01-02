@@ -137,7 +137,7 @@ typedef RemoteSessionOpener = Future<RemoteHostSession> Function(RemoteFailure? 
 ///   `RATE_LIMITED`, ...) surface as `{ok: false}` [DshRemoteException]s.
 class RemoteTunnelCarrier extends DshCarrier
     with _WorkspaceDownload
-    implements WorkspaceUploadProgressCarrier, InlineFileUploadCarrier, SessionListCarrier {
+    implements WorkspaceUploadProgressCarrier, InlineFileUploadCarrier, SessionListCarrier, ScopedSessionListCarrier {
   RemoteTunnelCarrier({
     required this.hostId,
     required RemoteSessionOpener open,
@@ -510,6 +510,16 @@ class RemoteTunnelCarrier extends DshCarrier
   Future<RpcResult> callSessionList(SessionArchiveFilter archivedFilter) =>
       _track(_call('session/list', const {'_request': <String, Object?>{}}, archivedFilter: archivedFilter));
 
+  @override
+  Future<RpcResult> callScopedSessionList({String? workspaceId}) => _track(
+    _call(
+      'session/list',
+      const {'_request': <String, Object?>{}},
+      archivedFilter: SessionArchiveFilter.active,
+      sessionListScope: {'workspaceId': ?workspaceId},
+    ),
+  );
+
   Future<RpcResult> _track(Future<RpcResult> call) async {
     _activeCalls++;
     try {
@@ -529,6 +539,7 @@ class RemoteTunnelCarrier extends DshCarrier
     Map<String, Object?> args, {
     Duration? timeout,
     SessionArchiveFilter? archivedFilter,
+    Map<String, Object?>? sessionListScope,
   }) async {
     if (!allowsEndpoint(endpoint) || _streamEndpoints.contains(endpoint)) {
       return RpcError(
@@ -545,8 +556,20 @@ class RemoteTunnelCarrier extends DshCarrier
     if (archivedFilter != null && session.capabilities.contains(SessionArchiveFilter.capability)) {
       request['archivedFilter'] = archivedFilter.name;
     }
-    final catalogue = _useCatalogue(session, endpoint, args) ? CatalogueDeadline(callTimeout, timeout) : null;
-    if (catalogue == null &&
+    if (sessionListScope != null) {
+      if (!session.capabilities.contains(ScopedSessionListCarrier.capability) ||
+          !session.capabilities.contains(SessionArchiveFilter.capability)) {
+        return const RpcError(DshRemoteException('FEATURE_NOT_SUPPORTED', 'Scoped session lists unavailable.'));
+      }
+      request['sessionListScope'] = sessionListScope;
+    }
+    // Neither Go page cursors nor compact summaries carry the scoped
+    // response's truncation contract. The Host rejects mixed formats.
+    final catalogue = sessionListScope == null && _useCatalogue(session, endpoint, args)
+        ? CatalogueDeadline(callTimeout, timeout)
+        : null;
+    if (sessionListScope == null &&
+        catalogue == null &&
         session.transport == 'relay' &&
         endpoint == 'session/list' &&
         session.capabilities.contains('remote.session.list.compact.v1') &&
@@ -611,6 +634,7 @@ class RemoteTunnelCarrier extends DshCarrier
             encoded ?? utf8.encode(jsonEncode(request)),
             catalogue?.initialTimeout ?? timeout,
             clock: catalogue?.clock,
+            maxResponseBytes: sessionListScope == null ? maxRemoteTransferBytes : 2 * 1024 * 1024 + 128,
           );
         }
       }
@@ -689,6 +713,7 @@ class RemoteTunnelCarrier extends DshCarrier
     Uint8List encoded,
     Duration? timeout, {
     Stopwatch? clock,
+    int maxResponseBytes = maxRemoteTransferBytes,
   }) async {
     if (!session.supportsTransfer) {
       throw RemoteRpcException(
@@ -745,7 +770,7 @@ class RemoteTunnelCarrier extends DshCarrier
           committed['transferId'] != transferId ||
           totalBytes == null ||
           totalBytes <= 0 ||
-          totalBytes > maxRemoteTransferBytes ||
+          totalBytes > maxResponseBytes ||
           responseChunks != (totalBytes + remoteTransferChunkBytes - 1) ~/ remoteTransferChunkBytes) {
         throw DshProtocolException('$endpoint: invalid remote transfer descriptor');
       }

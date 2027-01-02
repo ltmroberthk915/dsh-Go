@@ -128,6 +128,38 @@ void _start(WidgetTester tester, List<_Host> hosts) {
 void main() {
   tearDown(AgentBackendChoiceController.resetPreload);
 
+  testWidgets('same-named Codex folders start at the top and spelling aliases retain the offset', (tester) async {
+    const mainAlias = 'd:/MAIN/DSH-Go/';
+    const treeAlias = 'd:/WORKTREES/DSH-Go/';
+    final host = _Host('scroll');
+    for (var i = 0; i < 40; i++) {
+      host.thread('main $i', i.isEven ? _main : mainAlias);
+      host.thread('tree $i', i.isEven ? _tree : treeAlias);
+    }
+    _start(tester, [host]);
+    final scope = await _mount(tester, host);
+    final folders = scope.read(codexWorkspaceProvider.notifier);
+    final scrollable = find.descendant(of: find.byType(AgentSessionDrawerList), matching: find.byType(Scrollable));
+    ScrollPosition position() => tester.state<ScrollableState>(scrollable).position;
+
+    await folders.select([_main, mainAlias]);
+    await tester.pumpAndSettle();
+    position().jumpTo(520);
+    await tester.pump();
+    await folders.select([mainAlias, _main]);
+    await tester.pumpAndSettle();
+    expect(position().pixels, 520);
+    await folders.select([_tree, treeAlias]);
+    await tester.pumpAndSettle();
+    expect(position().pixels, 0);
+    position().jumpTo(320);
+    await tester.pump();
+    await folders.select([]);
+    await tester.pumpAndSettle();
+    expect(position().pixels, 0);
+    expect(host.requests, hasLength(1));
+  });
+
   test('folder equality keeps worktrees and POSIX case distinct and preserves the newest raw cwd', () {
     const paths = [
       _main,

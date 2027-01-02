@@ -15,6 +15,7 @@ import '../../state/connection_state.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/session_search.dart' show folderLabel;
+import '../../state/sessions_state.dart' show WorkspaceOverflowReads, sessionsProvider;
 import '../../state/workspace_sessions.dart';
 import '../../state/workspaces_state.dart';
 import '../chat/agent/agent_mark.dart';
@@ -213,6 +214,10 @@ class _WorkspaceSheetState extends ConsumerState<WorkspaceSheet> {
     if (view == null || !view.hasSize) return;
     String? next;
     for (final entry in _pending.entries) {
+      // A failed badge remains an upper bound with an explicit drawer retry.
+      // It must not block other visible workspaces from loading.
+      final missing = ref.read(workspaceSessionsProvider)?.missing[entry.key];
+      if (missing == null || ref.read(sessionsProvider.notifier).workspaceReadFailed(missing)) continue;
       final box = entry.value.currentContext?.findRenderObject() as RenderBox?;
       if (box == null || !box.hasSize) continue;
       final top = box.localToGlobal(Offset.zero, ancestor: view).dy;

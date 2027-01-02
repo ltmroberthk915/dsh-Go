@@ -37,6 +37,7 @@ import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
 import '../sessions_drawer.dart' show sessionSelectionColor;
 import 'drawer_actions.dart' show copySessionId;
+import 'drawer_viewport.dart';
 import 'folder_header.dart';
 import 'session_tile.dart';
 
@@ -716,7 +717,7 @@ class _AgentSessionDrawerListState extends AgentHistoryState<AgentSessionDrawerL
     }
 
     final collapsed = ref.watch(workspacePrefsProvider.select((p) => p.collapsed));
-    return RefreshIndicator(
+    final contents = RefreshIndicator(
       onRefresh: sessions.refresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -784,6 +785,14 @@ class _AgentSessionDrawerListState extends AgentHistoryState<AgentSessionDrawerL
             ),
         ],
       ),
+    );
+    final folder = history ?? cwd;
+    return DrawerViewport(
+      owner: (host: scope.host, sshTarget: scope.sshTarget),
+      backend: backend,
+      directory: folder == null ? null : agentFolderKey(folder),
+      projectTree: projects.isEmpty ? null : ref.watch(workspacePrefsProvider.select((p) => p.nestedProjects)),
+      child: contents,
     );
   }
 }
