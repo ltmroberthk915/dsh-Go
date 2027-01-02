@@ -161,7 +161,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   int _loadSeq = 0;
   int _appliedRefreshSeq = 0;
   List<SessionSummary> _all = const [];
-  final _overflow = _WorkspaceOverflow();
+  final _overflow = _WorkspaceCatalogue();
   Set<String> _archived = const {};
   ReadListOrigin? _origin;
   Future<List<SessionSummary>>? _buildRead;
@@ -593,12 +593,12 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   /// read once until it changes ([_titleFailures]: one that failed again
   /// later). What lands re-emits [state].
   void _readTitles(Ref r, DshClient client) {
-    if (identical(_titlesUnsupported, client)) return;
     var reads = _titleReads;
     if (reads == null || !identical(reads.client, client)) {
       reads?.retired = true;
       reads = _titleReads = _TitleReads(client, r, r.read(sessionTitleClockProvider));
     }
+    if (identical(_titlesUnsupported, client)) return;
     final now = reads.now();
     final queue = _all.where((s) => _needsTitle(s, now)).toList()..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     if (queue.length > titleReadsPerList) queue.length = titleReadsPerList;
@@ -612,17 +612,13 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   /// client, a retired queue's included ([_titleCallsOut]).
   void _nextTitles(_TitleReads reads) {
     final client = reads.client;
-    while (!reads.retired &&
-        reads.ref.mounted &&
-        (_titleCallsOut[client] ?? 0) < titleReadsAtOnce &&
-        (_overflow.queue.isNotEmpty || reads.queue.isNotEmpty)) {
-      final missing = _overflow.queue.isNotEmpty ? _overflow.queue.removeFirst() : null;
+    while (!reads.retired && reads.ref.mounted && (_titleCallsOut[client] ?? 0) < titleReadsAtOnce) {
+      final missing = _overflow.next(reads);
+      if (missing == null && reads.queue.isEmpty) return;
       final row = missing == null ? reads.queue.removeFirst() : null;
       if (row != null) {
         if (_archived.contains(row.sessionId) || _deleted.contains(row.sessionId)) continue;
         reads.running[row.sessionId] = row;
-      } else {
-        reads.overflowReads.add(missing!);
       }
       _titleCallsOut[client] = (_titleCallsOut[client] ?? 0) + 1;
       unawaited(missing != null ? _readWorkspaceRow(reads, missing) : _readTitle(reads, row!));
@@ -685,16 +681,18 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
         _titlesChanged(reads.ref);
       }
     }
-    if (stopQueue || identical(_titlesUnsupported, client)) {
-      reads.queue.clear();
-      return;
+    if (stopQueue || identical(_titlesUnsupported, client)) reads.queue.clear();
+    // Unsupported title projections do not disable a negotiated session/list.
+    // A broken connection, on the other hand, needs a visible retry.
+    if (stopQueue && _overflow.pausePending(reads)) {
+      _titlesChanged(reads.ref);
     }
     _nextTitles(reads);
   }
 
-  void _finishRead(_TitleReads reads, String id) {
+  void _finishRead(_TitleReads reads, String? id) {
     final client = reads.client;
-    reads.overflowReads.remove(id);
+    if (id != null) reads.overflowReads.remove(id);
     final out = (_titleCallsOut[client] ?? 1) - 1;
     if (out > 0) {
       _titleCallsOut[client] = out;

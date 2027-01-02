@@ -1,4 +1,6 @@
+import 'package:dsh_app/state/draft_store.dart';
 import 'package:dsh_app/state/drawer_view_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/session_attention_state.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/workspaces_state.dart';
@@ -49,6 +51,7 @@ Future<ProviderContainer> _pump(
   List<SessionSummary> sessions, {
   DrawerView view = const DrawerView(loaded: true),
   _Workspaces? workspaces,
+  ChatDraftOwner Function()? owner,
   Set<String> unread = const {},
   Map<String, PendingKind> pending = const {},
   ValueChanged<String>? onOpen,
@@ -60,6 +63,7 @@ Future<ProviderContainer> _pump(
     goldenApp(
       brightness: Brightness.light,
       overrides: [
+        if (owner != null) chatDraftOwnerProvider.overrideWith((_) => owner()),
         drawerScopeProvider.overrideWithValue(DrawerScope(sessions: sessions, bots: const [], scoped: false)),
         workspacesProvider.overrideWith(() => workspaces ?? _Workspaces()),
         currentSessionProvider.overrideWith(() => FakeCurrentSession(null)),
@@ -69,6 +73,7 @@ Future<ProviderContainer> _pump(
       home: Scaffold(
         body: Center(
           child: SizedBox(
+            key: const PageStorageKey('drawer'),
             width: 320,
             height: 400,
             child: Builder(
@@ -105,6 +110,68 @@ Finder get _scrollable => find.descendant(of: find.byType(DrawerConversationList
 Finder _tile(String id) => find.byKey(ValueKey('session-$id'));
 
 void main() {
+  testWidgets('a workspace owns the offset even when its rows are already cached', (tester) async {
+    var host = HostRef.local;
+    final registry = _Workspaces();
+    // The same rows stay mounted throughout. No loading screen or shorter
+    // result can reset the position on behalf of the workspace switch.
+    final container = await _pump(
+      tester,
+      List.generate(70, _Session.new),
+      workspaces: registry,
+      owner: () => (host: host, sshTarget: null),
+    );
+    final prefs = container.read(workspacePrefsProvider.notifier);
+    ScrollPosition position() => tester.state<ScrollableState>(_scrollable).position;
+
+    await prefs.select('first');
+    await tester.pump();
+    position().jumpTo(700);
+    await tester.pump();
+    registry.pin('s23');
+    await tester.pump();
+    expect(position().pixels, 700);
+    await prefs.select('second');
+    await tester.pump();
+    expect(position().pixels, 0);
+    position().jumpTo(350);
+    await tester.pump();
+    await prefs.select('first');
+    await tester.pump();
+    expect(position().pixels, 0);
+
+    position().jumpTo(400);
+    await tester.pump();
+    host = const HostRef.direct('other');
+    container.invalidate(chatDraftOwnerProvider);
+    await tester.pump();
+    expect(position().pixels, 0);
+  });
+
+  testWidgets('unassigned folders use full normalized paths and distinguish missing cwd from all', (tester) async {
+    final container = await _pump(tester, List.generate(50, _Session.new));
+    final prefs = container.read(workspacePrefsProvider.notifier);
+    ScrollPosition position() => tester.state<ScrollableState>(_scrollable).position;
+
+    await prefs.filterDirectory(r'D:\one\tool');
+    await tester.pump();
+    position().jumpTo(450);
+    await tester.pump();
+    await prefs.filterDirectory('d:/ONE/tool/');
+    await tester.pump();
+    expect(position().pixels, 450);
+    await prefs.filterDirectory('d:/two/tool');
+    await tester.pump();
+    expect(position().pixels, 0);
+    await prefs.filterDirectory('');
+    await tester.pump();
+    position().jumpTo(270);
+    await tester.pump();
+    await prefs.select(null);
+    await tester.pump();
+    expect(position().pixels, 0);
+  });
+
   testWidgets('1347 conversations only prepare nearby titles, including after selection changes', (tester) async {
     final sessions = List.generate(1347, _Session.new);
     final container = await _pump(tester, sessions);

@@ -9,11 +9,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
+import '../../../state/draft_store.dart';
 import '../../../state/drawer_view_state.dart';
 import '../../../state/read_list_identity.dart';
 import '../../../state/session_attention_state.dart';
 import '../../../state/session_created_state.dart';
 import '../../../state/sessions_state.dart';
+import '../../../state/workspace_sessions.dart' show directoryKey;
+import '../../../state/workspaces_state.dart';
 import '../../common/empty_view.dart';
 import '../../common/fluid_bits.dart';
 import '../../common/session_date.dart';
@@ -22,6 +25,7 @@ import '../../theme/app_icons.dart';
 import '../../theme/motion.dart';
 import '../sessions_drawer.dart' show sessionTitle;
 import 'drawer_actions.dart';
+import 'drawer_viewport.dart';
 import 'folder_header.dart';
 import 'session_swipe.dart';
 import 'session_tile.dart';
@@ -244,14 +248,23 @@ class DrawerConversationList extends ConsumerWidget {
     // Preserve keyed row/folder state when pinning, sorting or hiding the
     // leading row changes indices. A new filter still starts at the top.
     final indices = {for (var i = 0; i < rows.length; i++) rows[i].key: i};
-    return FluidFadeIn(
-      key: ValueKey(filter),
-      child: ListView.builder(
-        physics: AppMotion.scrollPhysics(context),
-        padding: padding,
-        itemCount: rows.length,
-        itemBuilder: (context, index) => rows[index].builder(context),
-        findChildIndexCallback: (key) => indices[key],
+    final (workspace, directory, tree) = ref.watch(
+      workspacePrefsProvider.select((p) => (p.filterId, p.directory, p.byProject ? p.nestedProjects : null)),
+    );
+    return DrawerViewport(
+      owner: ref.watch(chatDraftOwnerProvider),
+      workspaceId: workspace,
+      directory: directory == null ? null : directoryKey(directory),
+      projectTree: tree,
+      filter: filter,
+      child: FluidFadeIn(
+        child: ListView.builder(
+          physics: AppMotion.scrollPhysics(context),
+          padding: padding,
+          itemCount: rows.length,
+          itemBuilder: (context, index) => rows[index].builder(context),
+          findChildIndexCallback: (key) => indices[key],
+        ),
       ),
     );
   }

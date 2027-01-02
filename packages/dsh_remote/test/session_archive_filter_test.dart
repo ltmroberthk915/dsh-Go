@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:test/test.dart';
 
@@ -42,6 +44,80 @@ void main() {
     },
     'archivedFilter': ?filter,
   };
+
+  for (final capabilities in [
+    <String>[],
+    [ScopedSessionListCarrier.capability],
+    [SessionArchiveFilter.capability],
+  ]) {
+    test('incomplete scope negotiation sends no directory request ($capabilities)', () async {
+      host.capabilities.addAll(capabilities);
+      final client = await account.connectHost((await account.listHosts()).single);
+      expect(await client.scopedSessionList(), isNull);
+      expect(await client.scopedSessionList(workspaceId: 'w'), isNull);
+      expect(host.unaryRequests, isEmpty);
+    });
+  }
+
+  test('scoped reads keep the workspace on direct and chunked requests without mixing Go formats', () async {
+    host.capabilities.addAll([
+      ScopedSessionListCarrier.capability,
+      SessionArchiveFilter.capability,
+      'remote.session.list.compact.v1',
+      'remote.session.list.gzip.v1',
+    ]);
+    host.handlers['session/list'] = (_) {
+      final scope = host.unaryRequests.last['sessionListScope'] as Map<String, Object?>;
+      return {
+        'ok': true,
+        'value': {
+          'items': [
+            {'sessionId': scope['workspaceId'] ?? 'global'},
+          ],
+          'truncated': scope.isEmpty,
+        },
+      };
+    };
+    final client = await account.connectHost((await account.listHosts()).single);
+    final global = (await client.scopedSessionList())!;
+    expect(global.items.single.sessionId, 'global');
+    expect(global.truncated, isTrue);
+    host.directResponseLimit = 1;
+    final rows = (await client.scopedSessionList(workspaceId: 'w'))!;
+    expect(rows.items.single.sessionId, 'w');
+    expect(rows.truncated, isFalse);
+    final scoped = {
+      ...request('active'),
+      'sessionListScope': {'workspaceId': 'w'},
+    };
+    expect(host.unaryRequests, [
+      {...request('active'), 'sessionListScope': <String, Object?>{}},
+      scoped,
+      scoped,
+    ]);
+    expect(host.rpcMethods.where((m) => m == 'harness.remote.transfer.commit'), hasLength(1));
+    await client.remoteCarrier!.session!.rpc.call('harness.transport.describe', const {});
+  });
+
+  test('scoped transfer allows the full 2 MiB value plus envelope but rejects oversized descriptors', () async {
+    host.capabilities.addAll([ScopedSessionListCarrier.capability, SessionArchiveFilter.capability]);
+    final row = {'sessionId': 's', 'padding': ''};
+    final value = {
+      'items': [row],
+      'truncated': false,
+    };
+    row['padding'] = 'x' * (2 * 1024 * 1024 - utf8.encode(jsonEncode(value)).length);
+    host.directResponseLimit = 1;
+    host.handlers['session/list'] = (_) => {'ok': true, 'value': value};
+    final client = await account.connectHost((await account.listHosts()).single);
+    expect((await client.scopedSessionList())!.items.single.sessionId, 's');
+    final reads = host.rpcMethods.where((m) => m == 'harness.remote.transfer.read');
+    expect(reads.length, 5);
+    row['padding'] = '${row['padding']}${'x' * 128}';
+    await expectLater(client.scopedSessionList(), throwsA(isA<DshProtocolException>()));
+    expect(reads.length, 5);
+    await client.remoteCarrier!.session!.rpc.call('harness.transport.describe', const {});
+  });
 
   test('unfiltered calls stay complete; active and archived narrow only the outer envelope', () async {
     host.capabilities.add('remote.session.list.archive-filter.v1');

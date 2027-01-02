@@ -35,6 +35,17 @@ abstract interface class SessionListCarrier implements DshCarrier {
   Future<RpcResult> callSessionList(SessionArchiveFilter archivedFilter);
 }
 
+/// A filtered snapshot. Only a non-truncated response covers the entire scope.
+typedef ScopedSessionList = ({List<SessionSummary> items, bool truncated});
+
+/// Optional, independent of legacy archive filtering. Implementations must
+/// check both capabilities on the connection actually serving this request.
+abstract interface class ScopedSessionListCarrier implements DshCarrier {
+  static const capability = 'remote.session.list.scope.v1';
+
+  Future<RpcResult> callScopedSessionList({String? workspaceId});
+}
+
 /// `queue` waits for the next turn; `steer` injects into the running turn's
 /// next step.
 enum PromptMode {
@@ -434,11 +445,13 @@ class DshClient {
   // Sessions
 
   var _pendingLists = <(Object, SessionArchiveFilter?), Future<List<SessionSummary>>>{};
+  var _pendingScopedLists = <(Object, String?), Future<ScopedSessionList?>>{};
 
   /// A read started before a change must not answer a later refresh. Existing
   /// callers keep their futures; completion cleans only the original map.
   void invalidateSessionList() {
     if (_pendingLists.isNotEmpty) _pendingLists = {};
+    if (_pendingScopedLists.isNotEmpty) _pendingScopedLists = {};
   }
 
   /// `session/list`: every stored session, newest first, *including archived
@@ -478,6 +491,51 @@ class DshClient {
   /// still return the full list; callers keep filtering with [watchWorkspaces].
   Future<List<SessionSummary>> listSessionsFor(SessionArchiveFilter archivedFilter) =>
       carrier is SessionListCarrier ? _listSessions(archivedFilter) : listSessions();
+
+  /// Read active sessions before the Host applies its size limits. Omit
+  /// [workspaceId] for the global catalogue. Null means the current Host
+  /// cannot scope reads, never that the workspace is empty.
+  Future<ScopedSessionList?> scopedSessionList({String? workspaceId}) {
+    final transport = carrier;
+    if (transport is! ScopedSessionListCarrier) return Future.value();
+    if (workspaceId != null &&
+        (workspaceId.isEmpty ||
+            workspaceId.length > 128 ||
+            workspaceId.contains('\x00') ||
+            workspaceId.trim() != workspaceId)) {
+      throw ArgumentError('Invalid session list workspace ID');
+    }
+    final scope = mux.readScope;
+    if (scope == null) return _readScopedSessions(transport, workspaceId);
+    final pending = _pendingScopedLists;
+    final key = (scope, workspaceId);
+    return pending[key] ??= _readScopedSessions(transport, workspaceId).whenComplete(() {
+      pending.remove(key);
+    });
+  }
+
+  Future<ScopedSessionList?> _readScopedSessions(ScopedSessionListCarrier transport, String? workspaceId) async {
+    final generation = mux.generation;
+    final result = await transport.callScopedSessionList(workspaceId: workspaceId);
+    if (generation != null && !identical(generation, mux.generation)) {
+      throw const DshTransportException('session/list: connection changed during scoped read');
+    }
+    if (result is RpcError) {
+      if (result.error.code == 'FEATURE_NOT_SUPPORTED') return null;
+      throw result.error;
+    }
+    final value = asMap((result as RpcOk).value);
+    final items = asList(value?['items']);
+    final truncated = asBool(value?['truncated']);
+    if (items == null || items.length > 2048 || truncated == null) {
+      throw const DshProtocolException('session/list: invalid scoped response');
+    }
+    final rows = List<SessionSummary>.unmodifiable(items.map(SessionSummary.fromJson));
+    if (rows.any((row) => row.sessionId.isEmpty)) {
+      throw const DshProtocolException('session/list: invalid scoped row');
+    }
+    return (items: rows, truncated: truncated);
+  }
 
   Future<List<SessionSummary>> _listSessions(SessionArchiveFilter? filter) {
     // Reconnect wakes several readers together. Share only the in-flight
