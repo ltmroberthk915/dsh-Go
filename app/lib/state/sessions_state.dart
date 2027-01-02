@@ -593,12 +593,12 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   /// read once until it changes ([_titleFailures]: one that failed again
   /// later). What lands re-emits [state].
   void _readTitles(Ref r, DshClient client) {
-    if (identical(_titlesUnsupported, client)) return;
     var reads = _titleReads;
     if (reads == null || !identical(reads.client, client)) {
       reads?.retired = true;
       reads = _titleReads = _TitleReads(client, r, r.read(sessionTitleClockProvider));
     }
+    if (identical(_titlesUnsupported, client)) return;
     final now = reads.now();
     final queue = _all.where((s) => _needsTitle(s, now)).toList()..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     if (queue.length > titleReadsPerList) queue.length = titleReadsPerList;
@@ -681,9 +681,11 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
         _titlesChanged(reads.ref);
       }
     }
-    if (stopQueue || identical(_titlesUnsupported, client)) {
-      reads.queue.clear();
-      return;
+    if (stopQueue || identical(_titlesUnsupported, client)) reads.queue.clear();
+    // Unsupported title projections do not disable a negotiated session/list.
+    // A broken connection, on the other hand, needs a visible retry.
+    if (stopQueue && _overflow.pausePending(reads)) {
+      _titlesChanged(reads.ref);
     }
     _nextTitles(reads);
   }

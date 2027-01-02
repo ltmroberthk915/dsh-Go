@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dsh_app/state/agent_backend_state.dart' show activeAgentBackendProvider;
 import 'package:dsh_app/state/bots_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -24,6 +26,7 @@ class _ScopedHost extends FakePluginCarrier implements ScopedSessionListCarrier 
   _ScopedHost({required this.truncated}) : super(allowInstall: false);
   final bool truncated;
   final scopes = <String?>[];
+  String? failingWorkspace;
 
   @override
   Set<String> get peerCapabilities => {ScopedSessionListCarrier.capability, SessionArchiveFilter.capability};
@@ -31,10 +34,13 @@ class _ScopedHost extends FakePluginCarrier implements ScopedSessionListCarrier 
   @override
   Future<RpcResult> callScopedSessionList({String? workspaceId}) async {
     scopes.add(workspaceId);
+    if (workspaceId != null && workspaceId == failingWorkspace) {
+      return const RpcError(DshRemoteException('unknown-private-code', 'not available'));
+    }
     return RpcOk({
       'truncated': truncated,
       'items': [
-        {'sessionId': 'old', 'cwd': '/a', 'title': 'Actual'},
+        if (workspaceId == 'a') {'sessionId': 'old', 'cwd': '/a', 'title': 'Actual'},
         {'sessionId': 'outside', 'cwd': '/b'},
         {'sessionId': 'archived', 'cwd': '/a'},
       ],
@@ -73,6 +79,7 @@ void main() {
     bool computer = false,
     List<Workspace>? projects,
     FakePluginCarrier? source,
+    Completer<Object?>? titles,
   }) async {
     SharedPreferences.setMockInitialValues({});
     carrier = source ?? FakePluginCarrier(allowInstall: false);
@@ -98,10 +105,16 @@ void main() {
       final rows = result['items'] as List;
       (rows[1] as Map)['blank'] = true;
       (rows[2] as Map)['origin'] = 'subagent';
+      if (titles != null) {
+        for (final row in rows.cast<Map>()) {
+          row.remove('projections');
+        }
+      }
       return result;
     };
     carrier.handlers['session/projections'] = (args) {
       final id = (args['request'] as Map)['sessionId'] as String;
+      if (titles != null && id.startsWith('listed-')) return titles.future;
       if (id == 'unknown') return null;
       if (id == 'failed') throw const DshRemoteException('gateway/internal', 'temporary');
       return {
@@ -296,6 +309,94 @@ void main() {
     expect(reads(), unorderedEquals(['tail', 'blank']));
     expect(container.read(workspaceCountsProvider)['a'], 2);
   });
+
+  test('unsupported title reads release both slots to the pending workspace snapshot', () async {
+    final titles = Completer<Object?>();
+    final source = _ScopedHost(truncated: false);
+    await start(['old'], source: source, count: 10, titles: titles);
+    final recovery = container.listen(workspaceRecoveryProvider, (_, _) {});
+    expect(reads(), hasLength(2));
+    expect(source.scopes, isEmpty);
+    titles.completeError(const DshRemoteException('METHOD_NOT_ALLOWED', 'not supported'));
+    await settle();
+    expect(reads(), hasLength(2));
+    expect(source.scopes, ['a']);
+    expect(recovery.read(), WorkspaceRecovery.idle);
+    expect(visible(), ['old']);
+  });
+
+  test('a lost transport releases waiting workspace reads for explicit retry', () async {
+    final titles = Completer<Object?>();
+    await start(['old'], titles: titles);
+    final recovery = container.listen(workspaceRecoveryProvider, (_, _) {});
+    expect(reads(), hasLength(2));
+    titles.completeError(const DshTransportException('offline'));
+    await settle();
+    expect(recovery.read(), WorkspaceRecovery.failed);
+    expect(reads(), hasLength(2));
+    container.read(sessionsProvider.notifier).retryWorkspaceReads();
+    await settle();
+    expect(reads().skip(2), ['old']);
+    expect(visible(), ['old']);
+  });
+
+  test('a failed snapshot does not block the same registration in another workspace', () async {
+    final source = _ScopedHost(truncated: false)..failingWorkspace = 'b';
+    await start(
+      [],
+      count: 10,
+      source: source,
+      projects: const [
+        Workspace(workspaceId: 'a', path: '/a', title: 'A', sessionIds: ['old']),
+        Workspace(workspaceId: 'b', path: '/b', title: 'B', sessionIds: ['old']),
+      ],
+    );
+    container.read(workspacePrefsProvider);
+    prefs.set('b');
+    final recovery = container.listen(workspaceRecoveryProvider, (_, _) {});
+    await settle();
+    expect(recovery.read(), WorkspaceRecovery.failed);
+    prefs.set('a');
+    await settle();
+    expect(visible(), ['old']);
+    expect(source.scopes, ['b', 'a']);
+    source.failingWorkspace = null;
+    prefs.set('b');
+    await settle();
+    container.read(sessionsProvider.notifier).retryWorkspaceReads();
+    await settle();
+    expect(source.scopes, ['b', 'a', 'b']);
+    expect(recovery.read(), WorkspaceRecovery.idle);
+    expect(visible(), isEmpty);
+  });
+
+  for (final first in ['a', 'b']) {
+    test('a scoped match or omission stays with its own workspace ($first first)', () async {
+      final source = _ScopedHost(truncated: false);
+      await start(
+        [],
+        count: 10,
+        source: source,
+        projects: const [
+          Workspace(workspaceId: 'a', path: '/a', title: 'A', sessionIds: ['old']),
+          Workspace(workspaceId: 'b', path: '/b', title: 'B', sessionIds: ['old']),
+        ],
+      );
+      final second = first == 'a' ? 'b' : 'a';
+      container.read(workspacePrefsProvider);
+      prefs.set(first);
+      container.listen(workspaceRecoveryProvider, (_, _) {});
+      await settle();
+      expect(source.scopes, [first]);
+      prefs.set(second);
+      await settle();
+      expect(source.scopes, [first, second]);
+      expect(container.read(workspaceCountsProvider)['a'], 1);
+      expect(container.read(workspaceCountsProvider)['b'], 0);
+      expect(visible(), second == 'a' ? ['old'] : isEmpty);
+      expect(reads(), isEmpty);
+    });
+  }
 
   test('a shorter directory ignores stale registrations without projection requests', () async {
     await start(['listed-0', 'old'], count: 2047);

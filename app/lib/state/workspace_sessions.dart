@@ -82,6 +82,7 @@ final workspaceSessionsProvider = Provider<WorkspaceSessions?>((ref) {
     }
   }
   final all = <SessionSummary>[];
+  final controller = ref.read(sessionsProvider.notifier);
   for (final row in rows) {
     final id = row.sessionId;
     if (isExternalColdSession(row)) external.add(id);
@@ -91,7 +92,7 @@ final workspaceSessionsProvider = Provider<WorkspaceSessions?>((ref) {
     final assigned = owners[id];
     if (assigned != null) {
       for (final owner in assigned) {
-        groups[owner]!.add(row);
+        if (controller.matchesWorkspace(owner, id)) groups[owner]!.add(row);
       }
     } else if (ready) {
       final key = directoryKey(row.cwd);
@@ -105,15 +106,7 @@ final workspaceSessionsProvider = Provider<WorkspaceSessions?>((ref) {
       }
     }
   }
-  final missing = <String, Set<String>>{};
-  if (ready && owners.isNotEmpty) {
-    for (final id in ref.read(sessionsProvider.notifier).missingWorkspaceRows(owners.keys)) {
-      if (archived.contains(id)) continue;
-      for (final owner in owners[id]!) {
-        (missing[owner] ??= {}).add(id);
-      }
-    }
-  }
+  final missing = owners.isEmpty ? const <String, Set<String>>{} : controller.missingWorkspaceRows(owners, archived);
   return (all: all, groups: groups, unassigned: unassigned, missing: missing);
 });
 
@@ -135,5 +128,5 @@ final workspaceMemberReadProvider = Provider.autoDispose.family<WorkspaceRecover
   final controller = ref.watch(sessionsProvider.notifier);
   controller.readWorkspaceRows(workspace, missing);
   ref.onDispose(() => controller.stopWorkspaceRead(workspace));
-  return controller.workspaceReadFailed(missing) ? WorkspaceRecovery.failed : WorkspaceRecovery.loading;
+  return controller.workspaceReadFailed(id, missing) ? WorkspaceRecovery.failed : WorkspaceRecovery.loading;
 });

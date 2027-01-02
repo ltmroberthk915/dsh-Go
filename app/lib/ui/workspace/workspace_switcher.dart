@@ -217,7 +217,7 @@ class _WorkspaceSheetState extends ConsumerState<WorkspaceSheet> {
       // A failed badge remains an upper bound with an explicit drawer retry.
       // It must not block other visible workspaces from loading.
       final missing = ref.read(workspaceSessionsProvider)?.missing[entry.key];
-      if (missing == null || ref.read(sessionsProvider.notifier).workspaceReadFailed(missing)) continue;
+      if (missing == null || ref.read(sessionsProvider.notifier).workspaceReadFailed(entry.key, missing)) continue;
       final box = entry.value.currentContext?.findRenderObject() as RenderBox?;
       if (box == null || !box.hasSize) continue;
       final top = box.localToGlobal(Offset.zero, ancestor: view).dy;

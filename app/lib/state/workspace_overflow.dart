@@ -7,7 +7,11 @@ class _WorkspaceCatalogue {
   static const legacyLimit = 2048;
   final rows = <String, SessionSummary>{};
   final hidden = <String>{};
+  // The Host checks each workspace's execution root separately. A single ID
+  // can be registered in two roots and match only one of them.
+  final membership = <String, Map<String, bool>>{};
   final failed = <String>{};
+  final failedScopes = <String>{};
   final demands = <String, ({Workspace workspace, Set<String> ids})>{};
   final fetching = <String>{};
   final listedScopes = <String>{};
@@ -22,7 +26,9 @@ class _WorkspaceCatalogue {
     capped = scoped = false;
     rows.clear();
     hidden.clear();
+    membership.clear();
     failed.clear();
+    failedScopes.clear();
     demands.clear();
     listedScopes.clear();
     fetching.clear();
@@ -46,6 +52,7 @@ class _WorkspaceCatalogue {
     final known = listed.map((s) => s.sessionId).toSet();
     for (final id in known) {
       rows.remove(id);
+      membership.remove(id);
       hidden.remove(id);
       failed.remove(id);
     }
@@ -56,6 +63,7 @@ class _WorkspaceCatalogue {
 
   void forget(String id) {
     rows.remove(id);
+    membership.remove(id);
     hidden.remove(id);
     failed.remove(id);
     for (final demand in demands.values) {
@@ -71,6 +79,7 @@ class _WorkspaceCatalogue {
     };
     final before = rows.length;
     rows.removeWhere((id, _) => !members.contains(id));
+    membership.removeWhere((id, _) => !members.contains(id));
     hidden.retainAll(members);
     failed.retainAll(members);
     for (final entry in demands.entries) {
@@ -82,15 +91,27 @@ class _WorkspaceCatalogue {
     return before != rows.length;
   }
 
+  bool resolved(String key, String id) =>
+      hidden.contains(id) || (membership[id]?.containsKey(key) ?? rows.containsKey(id));
+
+  bool pausePending(_TitleReads reads) {
+    final before = failed.length;
+    for (final entry in demands.entries) {
+      if (fetching.contains(entry.key)) continue;
+      failed.addAll(entry.value.ids.where((id) => !reads.overflowReads.contains(id) && !resolved(entry.key, id)));
+    }
+    return failed.length != before;
+  }
+
   // Visible sheets and the selected workspace may coexist. A disappearing
   // consumer only withdraws its own pending work. In-flight reads share the
   // title reader's concurrency budget across all workspaces.
   _WorkspaceRead? next(_TitleReads reads) {
     for (final demand in demands.values) {
       final key = demand.workspace.workspaceId;
-      if (fetching.contains(key)) continue;
+      if (fetching.contains(key) || failedScopes.contains(key)) continue;
       final ids = demand.ids;
-      ids.removeWhere((id) => failed.contains(id) || hidden.contains(id) || rows.containsKey(id));
+      ids.removeWhere((id) => failed.contains(id) || resolved(key, id));
       if (ids.isEmpty) continue;
       if (scoped && !listedScopes.contains(key)) {
         fetching.add(key);
@@ -113,11 +134,17 @@ class _WorkspaceRead {
 }
 
 extension WorkspaceOverflowReads on SessionsController {
-  Set<String> missingWorkspaceRows(Iterable<String> registered) {
+  bool matchesWorkspace(String key, String id) {
+    final matches = _overflow.membership[id];
+    return matches == null || matches[key] == true;
+  }
+
+  Map<String, Set<String>> missingWorkspaceRows(Map<String, Set<String>> owners, Set<String> archived) {
     final reads = _titleReads;
     if (!_overflow.capped || reads == null) return const {};
     final known = {
-      for (final s in _inventory) s.sessionId,
+      for (final s in _all) s.sessionId,
+      ...archived,
       ..._archived,
       ..._deleted,
       ..._overflow.hidden,
@@ -125,18 +152,24 @@ extension WorkspaceOverflowReads on SessionsController {
     };
     final companion = reads.ref.read(companionSessionFilterProvider);
     final host = reads.ref.read(activeHostProvider);
-    return {
-      for (final id in registered)
-        if (id.isNotEmpty && !known.contains(id) && !companion(host, id)) id,
-    };
+    final missing = <String, Set<String>>{};
+    for (final id in owners.keys) {
+      if (id.isEmpty || known.contains(id) || companion(host, id)) continue;
+      for (final key in owners[id]!) {
+        if (!_overflow.resolved(key, id)) (missing[key] ??= {}).add(id);
+      }
+    }
+    return missing;
   }
 
-  bool workspaceReadFailed(Set<String> missing) => missing.isNotEmpty && missing.every(_overflow.failed.contains);
+  bool workspaceReadFailed(String key, Set<String> missing) =>
+      missing.isNotEmpty && (_overflow.failedScopes.contains(key) || missing.every(_overflow.failed.contains));
 
   void retryWorkspaceReads() {
     final reads = _titleReads;
     if (reads == null) return;
     _overflow.failed.clear();
+    _overflow.failedScopes.clear();
     _titlesChanged(reads.ref);
   }
 
@@ -170,7 +203,7 @@ extension WorkspaceOverflowReads on SessionsController {
         !_deleted.contains(member) &&
         !_archived.contains(member) &&
         !_all.any((s) => s.sessionId == member) &&
-        !_overflow.rows.containsKey(member);
+        !_overflow.resolved(key, member);
     try {
       if (id == null) {
         final result = await client.scopedSessionList(workspaceId: key);
@@ -183,11 +216,16 @@ extension WorkspaceOverflowReads on SessionsController {
         final requested = request.scope.where(missing).toSet();
         for (final row in result.items) {
           if (!requested.remove(row.sessionId)) continue;
+          (_overflow.membership[row.sessionId] ??= {})[key] = true;
           _overflow.rows[row.sessionId] = row;
         }
         // Only a complete response proves that an absent registration is
         // stale. A partial scope continues with the unresolved IDs only.
-        if (!result.truncated) _overflow.hidden.addAll(requested);
+        if (!result.truncated) {
+          for (final member in requested) {
+            (_overflow.membership[member] ??= {})[key] = false;
+          }
+        }
         return;
       }
 
@@ -196,6 +234,7 @@ extension WorkspaceOverflowReads on SessionsController {
       if (projection == null || projection.blank == true || projection.subagentIdentity != null) {
         _overflow.hidden.add(id);
       } else {
+        _overflow.membership[id]?[key] = true;
         final metadata = projection.values['sessionListMetadata'];
         final time = metadata is Map ? metadata['lastPromptAt'] : null;
         _overflow.rows[id] = SessionSummary(
@@ -214,7 +253,17 @@ extension WorkspaceOverflowReads on SessionsController {
     } catch (error) {
       if (!current()) return;
       final code = switch (error) {
-        DshRemoteException(:final code) when RegExp(r'^[a-zA-Z0-9_./-]{1,64}$').hasMatch(code) => code,
+        DshRemoteException(:final code) => switch (code) {
+          'METHOD_NOT_ALLOWED' ||
+          'RATE_LIMITED' ||
+          'AUTH_INVALID' ||
+          'gateway/method-not-found' ||
+          'gateway/internal' ||
+          'INVALID_MESSAGE' ||
+          'INTERNAL_ERROR' ||
+          'FEATURE_NOT_SUPPORTED' => code,
+          _ => 'remote-error',
+        },
         DshHttpException(:final statusCode) => 'http-$statusCode',
         DshProtocolException() => 'protocol',
         DshTransportException() => 'transport',
@@ -229,7 +278,7 @@ extension WorkspaceOverflowReads on SessionsController {
       final position = id == null ? 0 : workspace.sessionIds.indexOf(id) + 1;
       debugPrint('workspace-catalogue size=${workspace.sessionIds.length} member=$position code=$code');
       if (id == null) {
-        _overflow.failed.addAll(request.scope.where(missing));
+        _overflow.failedScopes.add(key);
       } else if (missing(id)) {
         _overflow.failed.add(id);
         // Pause a broken transport or an explicit refusal. A single bad
@@ -238,9 +287,7 @@ extension WorkspaceOverflowReads on SessionsController {
             error is DshTransportException ||
             error is DshHttpException && {401, 403, 429}.contains(error.statusCode) ||
             const {'METHOD_NOT_ALLOWED', 'RATE_LIMITED', 'AUTH_INVALID', 'gateway/method-not-found'}.contains(code)) {
-          for (final demand in _overflow.demands.values) {
-            _overflow.failed.addAll(demand.ids.where((s) => !reads.overflowReads.contains(s)));
-          }
+          _overflow.pausePending(reads);
         }
       }
     } finally {
